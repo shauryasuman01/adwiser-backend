@@ -147,10 +147,37 @@ async def closest_flows(db, client, site, where, configs, ap_names, window):
 
 
 @router.get('/overview')
-async def overview(request: Request, user=Depends(require_user)):
-    db=request.app.state.pg_pool; client=request.app.state.influx_client
-    session=await session_response(db,user); permissions=session['permissions']; now=now_ms()
-    window=scope_window(request.query_params,permissions,now)
+async def overview(
+    request: Request,
+    user=Depends(require_user)
+):
+    db = request.app.state.pg_pool
+    session = await session_response(db, user)
+
+    snapshot = await build_overview(
+        request,
+        session
+    )
+
+    return JSONResponse(
+        content=snapshot,
+        headers={'Cache-Control': 'no-store'}
+    )
+
+
+async def build_overview(request, session):
+
+    db = request.app.state.pg_pool
+    client = request.app.state.influx_client
+
+    permissions = session['permissions']
+    now = now_ms()
+
+    window = scope_window(
+        request.query_params,
+        permissions,
+        now
+    )
     sites=await db.fetch('SELECT site_id,name,timezone,sla_target_pct FROM site ORDER BY name,site_id')
     requested=request.query_params.get('site')
     chosen=next((s for s in sites if s['site_id']==requested),None) if requested is not None else (sites[0] if sites else None)
@@ -225,4 +252,7 @@ async def overview(request: Request, user=Depends(require_user)):
         floor_data.append({'floorId':f['floor_id'],'name':f['name'],'widthM':number(f['width_m']),'heightM':number(f['height_m']),'rooms':rooms,'planImageUrl':f['plan_image_url'],'aps':[{k:v for k,v in a.items() if k!='floorId'} for a in per_ap if a['floorId']==f['floor_id']]})
     data={'kpis':kpis,'floors':floor_data,'latency':latency,'throughput':throughput,'utilByAp':[{'label':a['name'],'value':a['util'],'tone':'neutral' if a['util'] is None else 'warn' if a['util']>util_warn else 'good','link':'/aps/'+quote(a['apId'],safe='')} for a in per_ap],'utilWarn':util_warn,'closest':closest,'recentAlerts':[alert_view(a) for a in alerts]}
     meta={'user':session['user'],'permissions':permissions,'sites':[site_view(s) for s in sites],'site':site_view(chosen),'window':window,'generatedAt':now_ms(),'source':'api','openAlerts':counts,'refreshS':refresh_seconds(window, permissions)}
-    return JSONResponse(content={'meta':meta,'data':data},headers={'Cache-Control':'no-store'})
+    return {
+    'meta': meta,
+    'data': data
+    }

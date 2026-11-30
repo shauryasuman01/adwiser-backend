@@ -1,3 +1,5 @@
+from app.routes.live import router as live_router
+from app.services.live_cache import SnapshotCache
 from app.routes.client_detail import router as client_detail_router
 from app.routes.clients import router as clients_router
 from app.routes.ap_detail import router as ap_detail_router
@@ -13,7 +15,7 @@ from app.routes.scheduler import router as scheduler_router
 from app.routes.signal import router as signal_router
 import asyncio
 import logging
-
+from app.config import env
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -58,62 +60,127 @@ async def lifespan(app: FastAPI):
     pool = await create_pool()
 
     try:
+
         async with create_client() as client:
 
             await check_postgres(pool)
+
             try:
                 await check_influx(client)
+
             except Exception:
-                logger.warning('InfluxDB unavailable at startup; telemetry routes will report unavailable')
+
+                logger.warning(
+                    "InfluxDB unavailable at startup; "
+                    "telemetry routes will report unavailable"
+                )
 
             app.state.pg_pool = pool
             app.state.influx_client = client
+            app.state.live_cache = SnapshotCache()
 
             stop_event = asyncio.Event()
 
-            worker = asyncio.create_task(
-                run_inventory_sync(
-                    pool,
-                    client,
-                    stop_event,
-                    interval_s=60
+            workers = []
+
+            # Start background workers only when enabled
+
+            if env.ENABLE_BACKGROUND_WORKERS:
+
+                logger.info(
+                    "Background workers enabled"
                 )
-            )
-            alert_worker = asyncio.create_task(run_alert_evaluator(pool, client, stop_event))
-            schedule_worker = asyncio.create_task(run_schedule_sync(pool, client, stop_event))
+
+                workers.append(
+                    asyncio.create_task(
+                        run_inventory_sync(
+                            pool,
+                            client,
+                            stop_event,
+                            interval_s=60
+                        ),
+                        name="inventory_sync"
+                    )
+                )
+
+                workers.append(
+                    asyncio.create_task(
+                        run_alert_evaluator(
+                            pool,
+                            client,
+                            stop_event
+                        ),
+                        name="alert_evaluator"
+                    )
+                )
+
+                workers.append(
+                    asyncio.create_task(
+                        run_schedule_sync(
+                            pool,
+                            client,
+                            stop_event
+                        ),
+                        name="schedule_sync"
+                    )
+                )
+
+            else:
+
+                logger.info(
+                    "Development mode: "
+                    "background workers disabled"
+                )
 
             logger.info("ADWISER backend ready")
 
             try:
+
                 yield
 
             finally:
-                stop_event.set()
 
-                try:
-                    await asyncio.wait_for(
-                        worker,
+                stop_event.set()
+                await app.state.live_cache.close()
+
+                if workers:
+
+                    _, pending = await asyncio.wait(
+                        workers,
                         timeout=15
                     )
-                except asyncio.TimeoutError:
-                    logger.warning(
-                        "Inventory worker shutdown timed out"
+
+                    for worker in pending:
+
+                        logger.warning(
+                            "%s shutdown timed out",
+                            worker.get_name()
+                        )
+
+                        worker.cancel()
+
+                    results = await asyncio.gather(
+                        *workers,
+                        return_exceptions=True
                     )
-                    worker.cancel()
-                try:
-                    await asyncio.wait_for(alert_worker, timeout=15)
-                except asyncio.TimeoutError:
-                    alert_worker.cancel()
-                try:
-                    await asyncio.wait_for(schedule_worker, timeout=15)
-                except asyncio.TimeoutError:
-                    schedule_worker.cancel()
+
+                    for worker, result in zip(
+                        workers, results
+                    ):
+
+                        if isinstance(result, Exception):
+
+                            logger.error(
+                                "Worker %s failed: %s",
+                                worker.get_name(),
+                                result
+                            )
 
     finally:
+
         await pool.close()
 
         logger.info("ADWISER backend stopped")
-
 
 app = FastAPI(
     title="ADWISER Backend",
@@ -124,6 +191,7 @@ app = FastAPI(
 app.include_router(auth_router)
 app.include_router(admin_router)
 app.include_router(overview_router)
+app.include_router(live_router)
 app.include_router(aps_router)
 app.include_router(ap_detail_router)
 app.include_router(clients_router)
