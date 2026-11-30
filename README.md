@@ -94,3 +94,7 @@ The live schedule payload averaged about 15.7 KiB (13.2–17.5 KiB observed). At
 Known limits: Wi-Fi and controller measurements are synthetic; raw history has no roll-up tier; Signal is public; ZeroMQ transport is not durable; AP channel and flow five-tuple remain unavailable until emitted/stored; the frontend can show only a representative radio; and floor-plan display size cannot be capped through backend metadata without changing physical dimensions. The protected dashboard was therefore left unchanged. See `docs/architecture.md`, `docs/scheduler.md`, `docs/telemetry-mapping.md`, and `docs/deployment.md`.
 
 Troubleshooting priorities are `/health`, backend logs, PostgreSQL connectivity, Influx authentication/database name, inventory worker counts, scheduler worker rejections, generator/ingestion clocks, and firewall reachability. Never fix a missing metric by substituting an arbitrary constant.
+
+## Generalized WebSocket live updates
+
+See [the live subscription protocol](docs/live-updates.md) for the nine-screen API, configuration, permissions and local verification.

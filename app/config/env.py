@@ -99,3 +99,16 @@ WS_ALLOWED_ORIGINS = [
     ).split(",")
     if origin.strip()
 ]
+
+
+def bounded_int(name, default, minimum, maximum):
+    value = int(os.getenv(name, default))
+    if not minimum <= value <= maximum:
+        raise ValueError(f'Invalid {name}: expected {minimum}..{maximum}')
+    return value
+
+
+LIVE_PUSH_INTERVAL_MS = bounded_int('LIVE_PUSH_INTERVAL_MS', 5000, 5000, 60000)
+LIVE_FAST_INTERVAL_MS = bounded_int('LIVE_FAST_INTERVAL_MS', 1000, 1000, 60000)
+LIVE_MAX_SOCKETS_PER_USER = bounded_int('LIVE_MAX_SOCKETS_PER_USER', 10, 1, 100)
+LIVE_MAX_CHANNELS = bounded_int('LIVE_MAX_CHANNELS', 128, 1, 1024)
