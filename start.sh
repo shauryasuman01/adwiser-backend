@@ -130,6 +130,8 @@ if [[ "$RUNNING" != "true" ]]; then
         app.main:app \
         --host 127.0.0.1 \
         --port 3001 \
+        --workers 1 --ws websockets --ws-max-size 4096 \
+        --ws-ping-interval 25 --ws-ping-timeout 20 \
         >> "$LOG_FILE" 2>&1 < /dev/null 9>&- &
 
     PID=$!

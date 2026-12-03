@@ -8,61 +8,64 @@ adwiser_fail() {
     exit 1
 }
 
-# Ask before installing system packages or changing permissions.
-adwiser_approve() {
-    local answer
+# Installation is automatic after invoking install.sh. sudo may prompt.
+adwiser_approve() { printf '%s\n' "$1"; }
 
-    echo
-    echo "$1"
-
-    if ! read -r -p "Continue? [y/N]: " answer < /dev/tty; then
-        adwiser_fail "Interactive approval required."
-    fi
-
-    case "$answer" in
-        y|Y|yes|YES) ;;
-        *) adwiser_fail "Installation cancelled." ;;
-    esac
-}
-
-# Check supported operating system.
 adwiser_ubuntu_ok() (
-    [[ -f /etc/os-release ]] || exit 1
+    [[ -r /etc/os-release ]] || exit 1
     source /etc/os-release
-
-    [[ "$ID" == "ubuntu" && "$VERSION_ID" == "24.04" ]]
+    [[ "$ID" == ubuntu ]]
 )
 
-# Install missing Ubuntu packages.
 adwiser_apt_install() {
-
-    adwiser_ubuntu_ok ||
-        adwiser_fail "Automatic APT setup requires Ubuntu 24.04."
-
-    command -v sudo >/dev/null 2>&1 ||
-        adwiser_fail "sudo is required."
-
-    adwiser_approve "Install missing packages: $*"
-
+    adwiser_ubuntu_ok || adwiser_fail "Automatic APT setup requires Ubuntu."
+    command -v sudo >/dev/null || adwiser_fail "sudo is required."
     sudo apt-get update
-
-    sudo apt-get install -y --no-remove "$@"
-
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "$@"
     hash -r
 }
 
-# Check Python and virtual environment support.
 adwiser_python_ok() {
-    local python_bin="${PYTHON_BIN:-python3.12}"
+    local p="${1:-${PYTHON_BIN:-python3.12}}"
+    command -v "$p" >/dev/null 2>&1 && "$p" -c 'import sys, venv, ensurepip; assert sys.version_info[:2] == (3,12)' >/dev/null 2>&1
+}
 
-    command -v "$python_bin" >/dev/null 2>&1 &&
-        "$python_bin" -c '
-import sys
-import venv
-import ensurepip
-
-assert sys.version_info[:2] == (3, 12)
-' >/dev/null 2>&1
+adwiser_prepare_python() {
+    local p uv installer managed="$HOME/.local/share/adwiser/uv/bin"
+    if [[ -n "${PYTHON_BIN:-}" ]] && adwiser_python_ok "$PYTHON_BIN"; then
+        export PYTHON_BIN
+        return
+    fi
+    if [[ -n "${PYTHON_BIN:-}" && "$PYTHON_BIN" != python3.12 ]]; then
+        adwiser_fail "Custom PYTHON_BIN is incompatible; use Python 3.12 or unset PYTHON_BIN."
+    fi
+    if adwiser_python_ok python3.12; then
+        export PYTHON_BIN="$(command -v python3.12)"
+        return
+    fi
+    if command -v python3.12 >/dev/null && apt-cache show python3.12-venv >/dev/null 2>&1; then
+        adwiser_apt_install python3.12-venv
+        if adwiser_python_ok python3.12; then
+            export PYTHON_BIN="$(command -v python3.12)"
+            return
+        fi
+    fi
+    if command -v uv >/dev/null; then uv="$(command -v uv)"; else uv="$managed/uv"; fi
+    if [[ ! -x "$uv" ]]; then
+        mkdir -p "$managed"
+        installer="$(mktemp)"
+        if ! curl -fsSL --retry 3 https://astral.sh/uv/0.13.10/install.sh -o "$installer" || ! env UV_INSTALL_DIR="$managed" UV_NO_MODIFY_PATH=1 sh "$installer"; then
+            rm -f "$installer"
+            adwiser_fail "Could not install uv."
+        fi
+        rm -f "$installer"
+    fi
+    "$uv" python install 3.12 --no-bin
+    p="$("$uv" python find --managed-python 3.12)"
+    adwiser_python_ok "$p" || adwiser_fail "Managed Python 3.12 failed verification."
+    export PYTHON_BIN="$p"
+    export PATH="$(dirname "$p"):$PATH"
+    hash -r
 }
 
 # Check Node.js and npm.
@@ -189,7 +192,8 @@ adwiser_prepare_docker() {
 
     fi
 
-    if [[ "$(docker context show)" != "default" ]]; then
+    if [[ "$(docker context show)" != "default" ||
+          "$(docker context inspect default --format '{{.Endpoints.docker.Host}}')" != "unix:///var/run/docker.sock" ]]; then
         adwiser_fail "Select the local default Docker context."
     fi
 
@@ -205,7 +209,7 @@ adwiser_prepare_docker() {
 
         adwiser_approve "Start the local Docker service."
 
-        sudo systemctl start docker
+        sudo systemctl enable --now docker
 
     fi
 
@@ -240,8 +244,9 @@ adwiser_prepare_docker() {
         tr ' ' '\n' |
         grep -qx docker; then
 
-        adwiser_approve \
-            "Add $current_user to the docker group. This grants root-equivalent Docker access."
+        if [[ "${ADWISER_ALLOW_DOCKER_GROUP:-0}" != 1 ]]; then
+            adwiser_fail "Docker group access is root-equivalent. Re-run with ADWISER_ALLOW_DOCKER_GROUP=1 to authorize adding your user."
+        fi
 
         sudo usermod -aG docker "$current_user"
 
@@ -287,34 +292,12 @@ adwiser_prerequisites() {
     command -v flock >/dev/null 2>&1 ||
         packages+=(util-linux)
 
-    # Python repositories.
-    if [[ "$role" != "dashboard" ]]; then
+    adwiser_ubuntu_ok || adwiser_fail "This installer targets Ubuntu."
 
-        if ! adwiser_python_ok; then
-
-            if [[ "${PYTHON_BIN:-python3.12}" != "python3.12" ]]; then
-                adwiser_fail "Custom PYTHON_BIN is unavailable or incompatible."
-            fi
-
-            packages+=(python3.12 python3.12-venv)
-
-        fi
-
-    fi
-
-    # HTTP connectivity tools.
-    if [[ "$role" != "generator" ]]; then
-
-        command -v curl >/dev/null 2>&1 ||
-            packages+=(curl)
-
-        if ! dpkg-query -W -f='${Status}' ca-certificates \
-            2>/dev/null | grep -q 'install ok installed'; then
-
-            packages+=(ca-certificates)
-
-        fi
-
+    # Download and TLS tools, also needed for managed Python.
+    command -v curl >/dev/null 2>&1 || packages+=(curl)
+    if ! dpkg-query -W -f='${Status}' ca-certificates 2>/dev/null | grep -q 'install ok installed'; then
+        packages+=(ca-certificates)
     fi
 
     # Node.js extraction dependency.
@@ -343,10 +326,12 @@ adwiser_prerequisites() {
     # Verify Python.
     if [[ "$role" != "dashboard" ]]; then
 
-        adwiser_python_ok ||
-            adwiser_fail "Python 3.12 or venv support is unavailable."
-
-        "${PYTHON_BIN:-python3.12}" --version
+        adwiser_prepare_python
+        "$PYTHON_BIN" --version
+        # Do not silently reuse a virtualenv from a different Python release.
+        if [[ -d .venv ]] && ! adwiser_python_ok .venv/bin/python; then
+            adwiser_fail "Existing .venv is incompatible; stop the service, rename .venv, then rerun install.sh."
+        fi
 
     fi
 

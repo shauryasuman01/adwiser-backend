@@ -183,6 +183,7 @@ The live schedule payload averaged about 15.7 KiB (13.2–17.5 KiB observed). At
 Known limits: Wi-Fi and controller measurements are synthetic; raw history has no roll-up tier; Signal is public; ZeroMQ transport is not durable; AP channel and flow five-tuple remain unavailable until emitted/stored; the frontend can show only a representative radio; and floor-plan display size cannot be capped through backend metadata without changing physical dimensions. The protected dashboard was therefore left unchanged. See `docs/architecture.md`, `docs/scheduler.md`, `docs/telemetry-mapping.md`, and `docs/deployment.md`.
 
 Troubleshooting priorities are `/health`, backend logs, PostgreSQL connectivity, Influx authentication/database name, inventory worker counts, scheduler worker rejections, generator/ingestion clocks, and firewall reachability. Never fix a missing metric by substituting an arbitrary constant.
+<<<<<<< HEAD
 =======
 - Monitor uses `/api/v1/adwiser` and the HttpOnly `adw_session` cookie. Its views return `meta` and `data`. Custom time ranges use epoch milliseconds, and unavailable measurements are represented by `null`. Mutating endpoints accept JSON and enforce role permissions.
 - Signal uses `/api/v1/filters`, `/api/v1/dashboard/performance`, and `/api/v1/stream/performance`. These routes are public and read-only. The stream emits `config`, then `snapshot` or `unavailable`. Signal may serve recent cached data with stale metadata.
@@ -190,3 +191,9 @@ Troubleshooting priorities are `/health`, backend logs, PostgreSQL connectivity,
 - WebSocket refresh defaults to 5 seconds or 1 second for live views with `resolution.1s`. Limits are configured in `.env.example`. The channel manager is process-local, so the launcher uses a single worker.
 - The API queries raw InfluxDB telemetry and builds historical buckets on demand. The schedule worker saves sampled snapshots, so some intermediate versions may be absent. Scheduler version metadata and its timeline come from the same snapshot. The dashboard shows one labelled representative radio per AP, while PostgreSQL stores all radios in that snapshot.
 >>>>>>> Stashed changes
+=======
+
+## Generalized WebSocket live updates
+
+See [the live subscription protocol](docs/live-updates.md) for the nine-screen API, configuration, permissions and local verification.
+>>>>>>> d8707f611b434290fb51d9f4a0ff5fdf59127082

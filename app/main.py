@@ -1,6 +1,7 @@
 <<<<<<< Updated upstream
 from app.routes.live import router as live_router
 from app.services.live_cache import SnapshotCache
+from app.services.live_manager import LiveManager
 from app.routes.client_detail import router as client_detail_router
 from app.routes.clients import router as clients_router
 from app.routes.ap_detail import router as ap_detail_router
@@ -85,6 +86,7 @@ async def lifespan(app: FastAPI):
             app.state.pg_pool = pool
             app.state.influx_client = client
             app.state.live_cache = SnapshotCache()
+<<<<<<< HEAD
 <<<<<<< Updated upstream
 =======
             app.state.live_manager = LiveManager(
@@ -95,6 +97,9 @@ async def lifespan(app: FastAPI):
                 env.LIVE_MAX_CHANNELS,
             )
 >>>>>>> Stashed changes
+=======
+            app.state.live_manager = LiveManager(app, env.LIVE_PUSH_INTERVAL_MS, env.LIVE_FAST_INTERVAL_MS, env.LIVE_MAX_SOCKETS_PER_USER, env.LIVE_MAX_CHANNELS)
+>>>>>>> d8707f611b434290fb51d9f4a0ff5fdf59127082
 
             stop_event = asyncio.Event()
             workers = []
@@ -146,6 +151,7 @@ async def lifespan(app: FastAPI):
                 yield
             finally:
                 stop_event.set()
+                await app.state.live_manager.close()
                 await app.state.live_cache.close()
 
                 if workers:
