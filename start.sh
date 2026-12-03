@@ -1,4 +1,3 @@
-
 #!/usr/bin/env bash
 
 set -Eeuo pipefail
@@ -126,7 +125,8 @@ fi
 # Launch FastAPI backend
 if [[ "$RUNNING" != "true" ]]; then
 
-    nohup .venv/bin/python -u -m uvicorn \
+    # Run from source without leaving bytecode caches in the checkout.
+    nohup .venv/bin/python -B -u -m uvicorn \
         app.main:app \
         --host 127.0.0.1 \
         --port 3001 \
@@ -194,7 +194,7 @@ if [[ "$DEMO_FLOOR" == "true" ]]; then
 
     echo "Checking demo floor configuration..."
 
-    .venv/bin/python - <<'PY'
+    .venv/bin/python -B - <<'PY'
 
 import asyncio
 import time
