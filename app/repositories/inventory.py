@@ -4,21 +4,13 @@ from app.database.influx import query_influx
 
 
 INVENTORY_TABLES = {
-    "sites": (
-        "site_inventory",
-        ["site_id"]
-    ),
     "aps": (
         "ap_inventory",
-        ["site_id", "ap_id"]
-    ),
-    "radios": (
-        "radio_inventory",
-        ["site_id", "ap_id", "radio"]
+        ["site_id", "bssid"]
     ),
     "stations": (
         "sta_inventory",
-        ["site_id", "sta_id"]
+        ["site_id", "mac"]
     ),
     "flows": (
         "flow_inventory",

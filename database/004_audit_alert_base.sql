@@ -21,7 +21,26 @@ CREATE TABLE IF NOT EXISTS alert (
 );
 CREATE TABLE IF NOT EXISTS event (
   event_id text PRIMARY KEY, site_id text REFERENCES site(site_id), ts timestamptz NOT NULL DEFAULT now(),
-  type text NOT NULL CHECK (type IN ('association','disassociation','roam','channel_change','agent_connected','agent_disconnected','schedule_recomputed','alert_raised','alert_cleared','alert_acknowledged','alert_resolved','note_added','user_signed_in','user_changed','role_access_changed')),
+  type text NOT NULL CHECK (
+      type IN (
+          'association',
+          'disassociation',
+          'roam',
+          'channel_change',
+          'agent_connected',
+          'agent_disconnected',
+          'schedule_recomputed',
+          'alert_raised',
+          'alert_cleared',
+          'alert_acknowledged',
+          'alert_resolved',
+          'note_added',
+          'user_signed_in',
+          'user_changed',
+          'role_access_changed',
+          'ap_location_changed'
+      )
+  ),
   severity text NOT NULL DEFAULT 'info' CHECK (severity IN ('critical','warning','info')),
   entity_type text CHECK (entity_type IN ('site','ap','client','flow','controller','user')),
   entity_id text, message text NOT NULL, actor text NOT NULL DEFAULT 'system', details jsonb NOT NULL DEFAULT '{}'::jsonb

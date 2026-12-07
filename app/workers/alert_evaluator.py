@@ -7,12 +7,26 @@ from app.database.influx import query_influx
 from app.routes.overview import predicate, now_ms
 
 logger=logging.getLogger(__name__)
-SUPPORTED={'ap_radio.util_busy_pct':('ap_radio','ap_id','util_busy_pct'),
- 'ap_radio.tx_retry_pct':('ap_radio','ap_id','tx_retry_pct'),
- 'flow_kpi.sla_state':('flow_kpi','flow_id','sla_state'),
- 'ack_fb.lat_p95_ms':('ack_fb','ap_id','lat_p95_ms'),
- 'sta_link.rssi_dbm':('sta_link','sta_id','rssi_dbm'),
- 'sta_link.tx_retry_pct':('sta_link','sta_id','tx_retry_pct')}
+SUPPORTED = {
+    'ap_radio.util_busy_pct': (
+        'ap_radio', 'bssid', 'util_busy_pct'
+    ),
+    'ap_radio.tx_retry_pct': (
+        'ap_radio', 'bssid', 'tx_retry_pct'
+    ),
+    'flow_kpi.sla_state': (
+        'flow_kpi', 'flow_id', 'sla_state'
+    ),
+    'ack_fb.lat_p95_ms': (
+        'ack_fb', 'bssid', 'lat_p95_ms'
+    ),
+    'sta_link.rssi_dbm': (
+        'sta_link', 'mac', 'rssi_dbm'
+    ),
+    'sta_link.tx_retry_pct': (
+        'sta_link', 'mac', 'tx_retry_pct'
+    ),
+}
 
 
 def triggered(value,operator,threshold):
@@ -38,7 +52,10 @@ async def evaluate_once(pool,influx):
                     if not spec or rule['threshold'] is None:continue
                     table,entity,metric=spec
                     span=max(rule['duration_s'],10)*1000
-                    where=predicate(sid,now-span-2000,now)
+                    where = (
+                        predicate(sid, now-span-2000, now)
+                        + f" AND {metric} IS NOT NULL"
+                    )
                     # min/max over the duration proves sustained conditions; one
                     # sample alone cannot satisfy a 30 or 60 second rule.
                     rows=await query_influx(influx,f'''SELECT {entity} AS entity_id,min(time) AS first_seen,max(time) AS last_seen,

@@ -24,8 +24,17 @@ def validate_snapshot(row):
     if int(row['superframe_us']) != total*slot_us:
         raise ValueError('slot duration does not fill superframe')
     occupied = {}
-    required = {'ap_id','radio','flow_id','direction','sla_class','start_slot',
-                'slots_alloc','slots_used','start_us','len_us'}
+    required = {
+        'bssid',
+        'flow_id',
+        'direction',
+        'sla_class',
+        'start_slot',
+        'slots_alloc',
+        'slots_used',
+        'start_us',
+        'len_us'
+    }
     for item in allocations:
         if not isinstance(item,dict) or set(item)!=required:
             raise ValueError('invalid allocation shape')
@@ -34,7 +43,7 @@ def validate_snapshot(row):
             raise ValueError('allocation outside superframe')
         if int(item['start_us'])!=start*slot_us or int(item['len_us'])!=count*slot_us:
             raise ValueError('allocation time does not match slots')
-        key=(item['ap_id'],item['radio'])
+        key = item['bssid']
         slots=occupied.setdefault(key,set())
         allocated=set(range(start,start+count))
         if slots & allocated:
@@ -64,15 +73,42 @@ async def sync_once(pool, influx, after=None):
                 allocations = validate_snapshot(row)
                 site=row['site_id']
                 if site not in inventory:
-                    aps={r['ap_id'] for r in await conn.fetch('SELECT ap_id FROM ap WHERE site_id=$1 AND retired_at IS NULL',site)}
-                    flows={r['flow_id']:r['direction'] for r in await conn.fetch('SELECT flow_id,direction FROM flow WHERE site_id=$1 AND retired_at IS NULL',site)}
-                    radios={(r['ap_id'],r['radio']) for r in await conn.fetch('''SELECT r.ap_id,r.radio FROM radio r
-                      JOIN ap a ON a.ap_id=r.ap_id WHERE a.site_id=$1 AND a.retired_at IS NULL''',site)}
-                    inventory[site]=(aps,flows,radios)
-                aps,flows,radios=inventory[site]
-                if any(a['ap_id'] not in aps or (a['ap_id'],a['radio']) not in radios
-                       or flows.get(a['flow_id'])!=a['direction'] for a in allocations):
-                    continue
+                    aps = {
+                        r['bssid']
+                        for r in await conn.fetch(
+                            '''SELECT bssid::text AS bssid
+                               FROM ap
+                               WHERE site_id=$1
+                               AND retired_at IS NULL''',
+                            site
+                        )
+                    }
+
+                    flows = {
+                        r['flow_id']: r['direction']
+                        for r in await conn.fetch(
+                            '''SELECT flow_id, direction
+                               FROM flow
+                               WHERE site_id=$1
+                               AND retired_at IS NULL''',
+                            site
+                        )
+                    }
+
+                    inventory[site] = (aps, flows)
+
+                aps, flows = inventory[site]
+
+                if any(
+                    a['bssid'] not in aps
+                    or flows.get(a['flow_id']) != a['direction']
+                    for a in allocations
+                ):
+                    logger.warning(
+                        'Schedule references unregistered inventory: %s',
+                        site
+                    )
+                    return inserted, after
                 payload=json.dumps(allocations,separators=(',',':'))
                 result=await conn.execute('''INSERT INTO schedule_version(
                   schedule_ver,run_id,site_id,computed_at,trigger,superframe_us,slot_us,total_slots,

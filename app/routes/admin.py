@@ -4,6 +4,7 @@ import json
 import re
 import time
 import uuid
+import math
 
 import asyncpg
 from fastapi import APIRouter, Depends, Request
@@ -268,3 +269,155 @@ async def update_role(role: str, request: Request, actor=Depends(admin_required)
         await audit(conn,scope,actor,"role_access_changed",role,"Updated " + role + " permissions",
                     {"added":sorted(set(next_grants)-old),"removed":sorted(old-set(next_grants))})
     return await view(db,request,actor,await roles_data(db),scope,window)
+
+@router.patch("/aps/{bssid}/location")
+async def update_ap_location(
+    bssid: str,
+    request: Request,
+    actor=Depends(admin_required)
+):
+    """Update static floor-map coordinates."""
+
+    bssid = bssid.lower()
+
+    # Validate BSSID.
+    if not re.fullmatch(
+        r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}", bssid
+    ):
+        fail(400, "INVALID_REQUEST", "Invalid BSSID.")
+
+    body = await read_body(request)
+
+    # Only location attributes are accepted.
+    if set(body) != {"floor_id", "x_m", "y_m"}:
+        fail(
+            400,
+            "INVALID_REQUEST",
+            "Provide floor_id, x_m and y_m."
+        )
+
+    floor = body["floor_id"]
+    x = body["x_m"]
+    y = body["y_m"]
+
+    # Reject invalid and negative coordinates.
+    if (
+        not isinstance(floor, str)
+        or not floor.strip()
+        or any(
+            type(v) not in (int, float)
+            or not math.isfinite(v)
+            or v < 0
+            for v in (x, y)
+        )
+    ):
+        fail(
+            400,
+            "INVALID_REQUEST",
+            "Invalid floor or coordinates."
+        )
+
+    db = request.app.state.pg_pool
+
+    scope = await get_scope(db, request)
+
+    site = scope[1]["site_id"]
+
+    async with db.acquire() as conn, conn.transaction():
+
+        # Recheck administrator authority.
+        await lock_admin(conn, request, actor)
+
+        # Retrieve floor dimensions.
+        dimensions = await conn.fetchrow("""
+            SELECT width_m, height_m
+            FROM floor
+            WHERE site_id = $1
+                AND floor_id = $2
+        """, site, floor)
+
+        if dimensions is None:
+            fail(
+                404,
+                "NOT_FOUND",
+                "Floor was not found in this site."
+            )
+
+        if (
+            dimensions["width_m"] is None
+            or dimensions["height_m"] is None
+        ):
+            fail(
+                400,
+                "INVALID_REQUEST",
+                "Configure floor dimensions first."
+            )
+
+        # Coordinates must be inside the floor.
+        if (
+            x > dimensions["width_m"]
+            or y > dimensions["height_m"]
+        ):
+            fail(
+                400,
+                "INVALID_REQUEST",
+                "Coordinates exceed floor boundaries."
+            )
+
+        # Update only location attributes.
+        row = await conn.fetchrow("""
+            UPDATE ap
+            SET
+                floor_id = $3,
+                x_m = $4,
+                y_m = $5
+            WHERE site_id = $1
+                AND bssid = $2::text::macaddr
+                AND retired_at IS NULL
+            RETURNING
+                bssid::text AS bssid,
+                floor_id,
+                x_m,
+                y_m
+        """, site, bssid, floor, float(x), float(y))
+
+        if row is None:
+            fail(
+                404,
+                "NOT_FOUND",
+                "Access point was not found in this site."
+            )
+
+        # Record location update in audit history.
+        await conn.execute("""
+            INSERT INTO event (
+                event_id,
+                site_id,
+                type,
+                severity,
+                entity_type,
+                entity_id,
+                message,
+                actor,
+                details
+            )
+            VALUES (
+                $1, $2,
+                'ap_location_changed',
+                'info',
+                'ap',
+                $3, $4, $5, $6::jsonb
+            )
+        """,
+            "ev-" + str(uuid.uuid4()),
+            site,
+            bssid,
+            "Updated AP location",
+            actor["user_id"],
+            json.dumps(body)
+        )
+
+    return JSONResponse(
+        {"data": dict(row)},
+        headers={"Cache-Control": "no-store"}
+    )

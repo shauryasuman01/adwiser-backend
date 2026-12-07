@@ -24,50 +24,46 @@ CREATE TABLE IF NOT EXISTS floor (
 );
 
 
--- 3. Access Point
 CREATE TABLE IF NOT EXISTS ap (
-    ap_id TEXT PRIMARY KEY,
+    bssid MACADDR PRIMARY KEY,
     site_id TEXT NOT NULL REFERENCES site(site_id),
-    floor_id TEXT,
-    name TEXT NOT NULL,
-    mac MACADDR UNIQUE,
+
+    ssid TEXT NOT NULL,
+    band TEXT NOT NULL CHECK (
+        band IN ('2.4 GHz', '5 GHz', '6 GHz')
+    ),
+    channel INTEGER NOT NULL CHECK (channel > 0),
+    channel_width_mhz INTEGER NOT NULL CHECK (channel_width_mhz > 0),
+    configured_tx_power_dbm DOUBLE PRECISION NOT NULL,
+
     vendor TEXT,
     model TEXT,
-    serial TEXT,
+    mgmt_ip INET,
     fw_version TEXT,
     agent_version TEXT,
-    mgmt_ip INET,
+
+    floor_id TEXT,
     x_m DOUBLE PRECISION,
     y_m DOUBLE PRECISION,
-    switch_id TEXT,
-    switch_port TEXT,
+
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     retired_at TIMESTAMPTZ,
 
     FOREIGN KEY (site_id, floor_id)
-        REFERENCES floor(site_id, floor_id)
+        REFERENCES floor(site_id, floor_id),
+
+    CHECK (
+        (floor_id IS NULL AND x_m IS NULL AND y_m IS NULL)
+        OR
+        (floor_id IS NOT NULL AND x_m IS NOT NULL
+         AND y_m IS NOT NULL AND x_m >= 0 AND y_m >= 0)
+    )
 );
 
-
--- 4. AP Radio
-CREATE TABLE IF NOT EXISTS radio (
-    ap_id TEXT NOT NULL REFERENCES ap(ap_id),
-    radio TEXT NOT NULL,
-
-    band TEXT NOT NULL CHECK (
-        band IN ('2.4 GHz', '5 GHz', '6 GHz')
-    ),
-
-    max_width_mhz INTEGER,
-
-    PRIMARY KEY (ap_id, radio)
-);
-
-
--- 5. Client / Station
 CREATE TABLE IF NOT EXISTS client (
-    sta_id TEXT PRIMARY KEY,
-    mac MACADDR UNIQUE,
+    site_id TEXT NOT NULL REFERENCES site(site_id),
+    mac MACADDR NOT NULL,
+
     mac_randomised BOOLEAN DEFAULT FALSE,
     hostname TEXT,
     label TEXT,
@@ -85,9 +81,10 @@ CREATE TABLE IF NOT EXISTS client (
     owner TEXT,
     ip INET,
     first_seen TIMESTAMPTZ DEFAULT NOW(),
-    last_seen TIMESTAMPTZ DEFAULT NOW()
-);
+    last_seen TIMESTAMPTZ DEFAULT NOW(),
 
+    PRIMARY KEY (site_id, mac)
+);
 
 -- 6. SLA Class
 CREATE TABLE IF NOT EXISTS sla_class (
@@ -105,10 +102,10 @@ CREATE TABLE IF NOT EXISTS sla_class (
 
 -- 7. Network Flow
 CREATE TABLE IF NOT EXISTS flow (
-    flow_id TEXT PRIMARY KEY,
+    flow_id TEXT NOT NULL,    
     site_id TEXT NOT NULL REFERENCES site(site_id),
     name TEXT NOT NULL,
-    sta_id TEXT NOT NULL REFERENCES client(sta_id),
+    mac MACADDR NOT NULL,
     sla_class_id TEXT REFERENCES sla_class(sla_class_id),
 
     direction TEXT NOT NULL CHECK (
@@ -129,8 +126,12 @@ CREATE TABLE IF NOT EXISTS flow (
     managed BOOLEAN DEFAULT TRUE,
     created_at TIMESTAMPTZ DEFAULT NOW(),
     created_by TEXT,
-    retired_at TIMESTAMPTZ
-);
+    retired_at TIMESTAMPTZ,
+
+    PRIMARY KEY (site_id, flow_id),
+
+    FOREIGN KEY (site_id, mac)
+        REFERENCES client(site_id, mac));
 
 
 -- Indexes for faster lookups
@@ -145,6 +146,6 @@ CREATE INDEX IF NOT EXISTS idx_flow_site
     ON flow(site_id);
 
 CREATE INDEX IF NOT EXISTS idx_flow_station
-    ON flow(sta_id);
+    ON flow(site_id, mac);
 
 COMMIT;
