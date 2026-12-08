@@ -1,6 +1,10 @@
 """ADWISER backend application entry point."""
 
 import asyncio
+
+from app import config
+from app.live import LiveManager, SnapshotCache
+from app.live import router as live_router
 import logging
 import os
 import uuid
@@ -12,52 +16,37 @@ from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.exceptions import RequestValidationError
 
-from app.middleware.auth import (
-    AuthError,
-    auth_error_handler
-)
+from app.auth import AuthError, auth_error_handler
 
 # Import all API routers.
 
-from app.routes.auth import router as auth_router
-from app.routes.admin import router as admin_router
-from app.routes.overview import router as overview_router
-from app.routes.aps import router as aps_router
-from app.routes.ap_detail import router as ap_detail_router
-from app.routes.clients import router as clients_router
-from app.routes.client_detail import router as client_detail_router
-from app.routes.client_history import router as client_history_router
-from app.routes.flows import router as flows_router
-from app.routes.alerts import router as alerts_router
-from app.routes.events import router as events_router
-from app.routes.scheduler import router as scheduler_router
-from app.routes.signal import router as signal_router
+from app.auth import router as auth_router
+from app.auth import admin_router
+from app.api import overview_router
+from app.api import aps_router
+from app.api import ap_detail_router
+from app.api import clients_router
+from app.api import client_detail_router
+from app.history import router as client_history_router
+from app.api import flows_router
+from app.api import alerts_router
+from app.api import events_router
+from app.api import scheduler_router
+from app.api import signal_router
 
 # Database connections.
 
-from app.database.postgres import (
-    create_pool,
-    check_postgres
-)
+from app.db import create_pool, check_postgres
 
-from app.database.influx import (
-    create_client,
-    check_influx
-)
+from app.db import create_client, check_influx
 
 # Background workers.
 
-from app.workers.inventory_sync import (
-    run_inventory_sync
-)
+from app.workers import run_inventory_sync
 
-from app.workers.alert_evaluator import (
-    run_alert_evaluator
-)
+from app.workers import run_alert_evaluator
 
-from app.workers.schedule_sync import (
-    run_schedule_sync
-)
+from app.workers import run_schedule_sync
 
 
 # -------------------------------------------------------
@@ -80,135 +69,92 @@ logger = logging.getLogger(__name__)
 # Application lifecycle
 # -------------------------------------------------------
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
 
-    logger.info(
-        "Starting ADWISER backend"
-    )
+    logger.info("Starting ADWISER backend")
 
-    # Create PostgreSQL connection pool.
     pool = await create_pool()
 
     try:
-
-        # Create shared InfluxDB client.
         async with create_client() as client:
 
             await check_postgres(pool)
 
             try:
-
                 await check_influx(client)
-
             except Exception:
+                logger.warning("InfluxDB unavailable")
 
-                logger.warning(
-                    "InfluxDB unavailable at startup; "
-                    "telemetry routes will report unavailable"
-                )
-
-            # Store database connections in application state.
             app.state.pg_pool = pool
-
             app.state.influx_client = client
 
+            app.state.live_cache = SnapshotCache()
+
+            app.state.live_manager = LiveManager(
+                app,
+                normal_ms=config.LIVE_PUSH_INTERVAL_MS,
+                fast_ms=config.LIVE_FAST_INTERVAL_MS,
+                max_sockets=config.LIVE_MAX_SOCKETS_PER_USER,
+                max_channels=config.LIVE_MAX_CHANNELS
+            )
+
             stop_event = asyncio.Event()
+            workers = []
 
-            # Start inventory synchronisation.
-            worker = asyncio.create_task(
+            if config.ENABLE_BACKGROUND_WORKERS:
 
-                run_inventory_sync(
-                    pool,
-                    client,
-                    stop_event,
-                    interval_s=60
-                )
-            )
+                workers = [
+                    asyncio.create_task(
+                        run_inventory_sync(
+                            pool, client, stop_event,
+                            interval_s=60
+                        )
+                    ),
+                    asyncio.create_task(
+                        run_alert_evaluator(
+                            pool, client, stop_event
+                        )
+                    ),
+                    asyncio.create_task(
+                        run_schedule_sync(
+                            pool, client, stop_event
+                        )
+                    )
+                ]
 
-            # Start alert evaluation.
-            alert_worker = asyncio.create_task(
-
-                run_alert_evaluator(
-                    pool,
-                    client,
-                    stop_event
-                )
-            )
-
-            # Start schedule synchronisation.
-            schedule_worker = asyncio.create_task(
-
-                run_schedule_sync(
-                    pool,
-                    client,
-                    stop_event
-                )
-            )
-
-            logger.info(
-                "ADWISER backend ready"
-            )
+            logger.info("ADWISER backend ready")
 
             try:
-
                 yield
 
             finally:
-
-                # Inform workers that shutdown has started.
                 stop_event.set()
 
                 try:
+                    if workers:
+                        done, pending = await asyncio.wait(
+                            workers, timeout=15
+                        )
 
-                    await asyncio.wait_for(
-                        worker,
-                        timeout=15
-                    )
+                        for task in pending:
+                            task.cancel()
 
-                except asyncio.TimeoutError:
-
-                    logger.warning(
-                        "Inventory worker shutdown timed out"
-                    )
-
-                    worker.cancel()
-
-                try:
-
-                    await asyncio.wait_for(
-                        alert_worker,
-                        timeout=15
-                    )
-
-                except asyncio.TimeoutError:
-
-                    alert_worker.cancel()
-
-                try:
-
-                    await asyncio.wait_for(
-                        schedule_worker,
-                        timeout=15
-                    )
-
-                except asyncio.TimeoutError:
-
-                    schedule_worker.cancel()
+                        await asyncio.gather(
+                            *workers,
+                            return_exceptions=True
+                        )
+                finally:
+                    try:
+                        await app.state.live_manager.close()
+                    finally:
+                        await app.state.live_cache.close()
 
     finally:
-
-        # Close PostgreSQL connection pool.
         await pool.close()
+        logger.info("ADWISER backend stopped")
 
-        logger.info(
-            "ADWISER backend stopped"
-        )
-
-
-# -------------------------------------------------------
-# Initialise FastAPI
-# -------------------------------------------------------
 
 app = FastAPI(
 
@@ -253,6 +199,7 @@ app.include_router(events_router)
 app.include_router(scheduler_router)
 
 app.include_router(signal_router)
+app.include_router(live_router)
 
 
 # -------------------------------------------------------

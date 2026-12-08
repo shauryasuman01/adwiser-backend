@@ -12,12 +12,12 @@ from fastapi import FastAPI, Depends, Request
 from fastapi.testclient import TestClient
 from starlette.testclient import WebSocketDenialResponse
 from starlette.websockets import WebSocketDisconnect
-from app.config import env
-from app.middleware.auth import require_user, AuthError, auth_error_handler
-from app.routes.live import router
-from app.services.live_manager import LiveManager
-from app.services.live_registry import canonical_path, interval_seconds
-from app.services.session import hash_token, session_response
+from app import config as env
+from app.auth import require_user, AuthError, auth_error_handler
+from app.live import router
+from app.live import LiveManager
+from app.live import canonical_path, interval_seconds
+from app.auth import hash_token, session_response
 
 ORIGIN = 'http://localhost:5173'
 URL = '/api/v1/adwiser/live'

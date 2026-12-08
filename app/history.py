@@ -1,3 +1,4 @@
+# === routes/client_history ===
 """Historical client data, chart aggregation and CSV export."""
 
 import asyncio
@@ -10,10 +11,10 @@ import re
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
-from app.database.influx import query_influx
-from app.middleware.auth import AuthError, require_user
-from app.services.monitor import scope, envelope
-from app.routes.overview import epoch, literal, predicate
+from app.db import query_influx
+from app.auth import AuthError, require_user
+from app.api import scope, envelope
+from app.api import epoch, literal, predicate
 
 
 router = APIRouter(

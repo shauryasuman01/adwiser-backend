@@ -12,20 +12,6 @@ RUNTIME_DIR=".adwiser-runtime"
 PID_FILE="$RUNTIME_DIR/backend.pid"
 LOG_FILE="$RUNTIME_DIR/service.log"
 
-DEMO_FLOOR=false
-
-for arg in "$@"; do
-    case "$arg" in
-        --demo-floor)
-            DEMO_FLOOR=true
-            ;;
-        *)
-            echo "Unknown argument: $arg"
-            exit 1
-            ;;
-    esac
-done
-
 mkdir -p "$RUNTIME_DIR"
 
 exec 9>"$RUNTIME_DIR/lock"
@@ -86,7 +72,7 @@ READY=false
 for ((i=0; i<60; i++)); do
 
     if docker exec "$CONTAINER" \
-        pg_isready -U adwiser -d adwiser_config \
+        pg_isready -U adwiser -d adwiser_config_v3 \
         >/dev/null 2>&1; then
 
         READY=true
@@ -191,112 +177,6 @@ fi
 
 echo "Backend health check passed."
 
-# Initialize demo floor after inventory synchronization
-if [[ "$DEMO_FLOOR" == "true" ]]; then
-
-    echo "Checking demo floor configuration..."
-
-    .venv/bin/python -B - <<'PY'
-
-import asyncio
-import time
-
-from pathlib import Path
-
-import asyncpg
-
-from app.config import env
-
-
-async def setup_floor():
-
-    conn = await asyncpg.connect(
-        host=env.PG_HOST,
-        port=env.PG_PORT,
-        database=env.PG_DATABASE,
-        user=env.PG_USER,
-        password=env.PG_PASSWORD,
-    )
-
-    try:
-
-        deadline = time.monotonic() + 120
-
-        while time.monotonic() < deadline:
-
-            ready = await conn.fetchval("""
-                SELECT EXISTS (
-                    SELECT 1 FROM site
-                    WHERE site_id = 'site-01'
-                    AND name = 'Pilot Site'
-                )
-                AND (
-                    SELECT COUNT(*)
-                    FROM ap
-                    WHERE site_id = 'site-01'
-                    AND ap_id IN (
-                        'ap-01',
-                        'ap-02',
-                        'ap-03',
-                        'ap-04'
-                    )
-                ) = 4
-            """)
-
-            if ready:
-                break
-
-            print("Waiting for inventory synchronization...")
-
-            await asyncio.sleep(5)
-
-        else:
-            raise RuntimeError(
-                "Pilot inventory is not ready. "
-                "Ensure generator and ingestion are running. "
-                "Then retry bash start.sh --demo-floor."
-            )
-
-        migration = Path(
-            "database/008_pilot_demo_floor.sql"
-        )
-
-        await conn.execute(
-            migration.read_text()
-        )
-
-        assigned = await conn.fetchval("""
-            SELECT COUNT(*)
-            FROM ap
-            WHERE site_id = 'site-01'
-            AND floor_id = 'pilot-demo-floor'
-            AND x_m IS NOT NULL
-            AND y_m IS NOT NULL
-        """)
-
-        print(
-            f"Demo floor initialized: "
-            f"{assigned}/4 APs assigned."
-        )
-
-        if assigned != 4:
-            print(
-                "Some APs may already have custom "
-                "floor assignments or coordinates. "
-                "Existing configuration was preserved."
-            )
-
-    finally:
-        await conn.close()
-
-
-asyncio.run(setup_floor())
-
-PY
-
-fi
-
-echo
 echo "======================================"
 echo " ADWISER Backend is running"
 echo "======================================"

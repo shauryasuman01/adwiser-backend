@@ -1,3 +1,136 @@
+# === database/postgres.py ===
+import asyncpg
+
+from app import config as env
+
+
+async def create_pool():
+
+    return await asyncpg.create_pool(
+        host=env.PG_HOST,
+        port=env.PG_PORT,
+        database=env.PG_DATABASE,
+        user=env.PG_USER,
+        password=env.PG_PASSWORD,
+        min_size=1,
+        max_size=10,
+        timeout=5
+    )
+
+
+async def check_postgres(pool):
+
+    return await pool.fetchval(
+        "SELECT current_database()"
+    )
+
+
+# === database/influx.py ===
+import httpx
+
+from app import config as env
+
+
+def create_client():
+
+    return httpx.AsyncClient(
+        base_url=env.INFLUX_URL,
+        headers={
+            "Authorization": f"Bearer {env.INFLUX_TOKEN}",
+            "Accept": "application/json"
+        },
+        timeout=10.0
+    )
+
+
+async def query_influx(client, sql):
+
+    response = await client.get(
+        "/api/v3/query_sql",
+        params={
+            "db": env.INFLUX_DATABASE,
+            "q": sql,
+            "format": "json"
+        }
+    )
+
+    if not response.is_success:
+        raise RuntimeError(
+            f"InfluxDB query failed: HTTP {response.status_code}"
+        )
+
+    return response.json()
+
+
+async def check_influx(client):
+
+    return await query_influx(
+        client,
+        "SELECT 1 AS healthy"
+    )
+
+
+# === repositories/inventory.py ===
+import asyncio
+
+
+
+INVENTORY_TABLES = {
+    "aps": (
+        "ap_inventory",
+        ["site_id", "bssid"]
+    ),
+    "stations": (
+        "sta_inventory",
+        ["site_id", "mac"]
+    ),
+    "flows": (
+        "flow_inventory",
+        ["site_id", "flow_id"]
+    )
+}
+
+
+async def get_latest_records(client, table, keys):
+
+    partition = ", ".join(keys)
+
+    sql = f"""
+        SELECT *
+        FROM (
+            SELECT *,
+                ROW_NUMBER() OVER (
+                    PARTITION BY {partition}
+                    ORDER BY time DESC
+                ) AS row_num
+            FROM {table}
+        ) AS ranked
+        WHERE row_num = 1
+    """
+
+    records = await query_influx(client, sql)
+
+    for record in records:
+        record.pop("row_num", None)
+
+    return records
+
+
+async def get_inventory(client):
+
+    tasks = [
+        get_latest_records(client, table, keys)
+        for table, keys in INVENTORY_TABLES.values()
+    ]
+
+    results = await asyncio.gather(*tasks)
+
+    return dict(
+        zip(INVENTORY_TABLES.keys(), results)
+    )
+
+
+# === repositories/registration.py ===
 """Register telemetry inventory in PostgreSQL."""
 
 import hashlib
@@ -146,6 +279,71 @@ async def register_inventory(pool, inventory):
 
                 for row in inventory["aps"]
             ])
+
+
+            # Register physical AP identities using base MAC.
+            for row in inventory["aps"]:
+
+                base_mac = row.get("base_mac")
+
+                # Support older inventory messages.
+                if base_mac is None:
+                    continue
+
+                import re
+
+                if (
+                    not isinstance(base_mac, str)
+                    or not re.fullmatch(
+                        r"(?:[0-9a-f]{2}:){5}[0-9a-f]{2}",
+                        base_mac
+                    )
+                    or int(base_mac[:2], 16) & 1
+                    or base_mac == "00:00:00:00:00:00"
+                ):
+                    raise ValueError("Invalid physical AP base MAC")
+
+                site_id = row["site_id"]
+                bssid = row["bssid"]
+
+                physical = await conn.fetchval("""
+                    INSERT INTO physical_ap (
+                        base_mac,
+                        site_id
+                    )
+                    VALUES (
+                        $1::text::macaddr,
+                        $2
+                    )
+                    ON CONFLICT (base_mac)
+                    DO UPDATE SET
+                        site_id = physical_ap.site_id
+                    WHERE physical_ap.site_id = EXCLUDED.site_id
+                    RETURNING base_mac::text
+                """, base_mac, site_id)
+
+                if physical is None:
+                    raise ValueError(
+                        f"Physical AP belongs to another site: {base_mac}"
+                    )
+
+                registered = await conn.fetchval("""
+                    UPDATE ap
+                    SET base_mac = $3::text::macaddr
+                    WHERE site_id = $1
+                      AND bssid = $2::text::macaddr
+                      AND (
+                          base_mac IS NULL
+                          OR base_mac = $3::text::macaddr
+                      )
+                    RETURNING bssid::text
+                """, site_id, bssid, base_mac)
+
+                if registered is None:
+                    raise ValueError(
+                        f"Conflicting physical AP mapping: {bssid}"
+                    )
+
 
             # ==========================================
             # 3. Register stations using site and MAC

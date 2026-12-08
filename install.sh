@@ -3,7 +3,375 @@
 set -Eeuo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
-source ./prerequisites.sh
+
+# Shared ADWISER prerequisite installer.
+# Source this file from install.sh.
+
+adwiser_fail() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+# Installation is automatic after invoking install.sh. sudo may prompt.
+adwiser_approve() { printf '%s\n' "$1"; }
+
+adwiser_ubuntu_ok() (
+    [[ -r /etc/os-release ]] || exit 1
+    source /etc/os-release
+    [[ "$ID" == ubuntu ]]
+)
+
+adwiser_apt_install() {
+    adwiser_ubuntu_ok || adwiser_fail "Automatic APT setup requires Ubuntu."
+    command -v sudo >/dev/null || adwiser_fail "sudo is required."
+    sudo apt-get update
+    sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove "$@"
+    hash -r
+}
+
+adwiser_python_ok() {
+    local p="${1:-${PYTHON_BIN:-python3.12}}"
+    command -v "$p" >/dev/null 2>&1 && "$p" -c 'import sys, venv, ensurepip; assert sys.version_info[:2] == (3,12)' >/dev/null 2>&1
+}
+
+adwiser_prepare_python() {
+    local p uv installer managed="$HOME/.local/share/adwiser/uv/bin"
+    if [[ -n "${PYTHON_BIN:-}" ]] && adwiser_python_ok "$PYTHON_BIN"; then
+        export PYTHON_BIN
+        return
+    fi
+    if [[ -n "${PYTHON_BIN:-}" && "$PYTHON_BIN" != python3.12 ]]; then
+        adwiser_fail "Custom PYTHON_BIN is incompatible; use Python 3.12 or unset PYTHON_BIN."
+    fi
+    if adwiser_python_ok python3.12; then
+        export PYTHON_BIN="$(command -v python3.12)"
+        return
+    fi
+    if command -v python3.12 >/dev/null && apt-cache show python3.12-venv >/dev/null 2>&1; then
+        adwiser_apt_install python3.12-venv
+        if adwiser_python_ok python3.12; then
+            export PYTHON_BIN="$(command -v python3.12)"
+            return
+        fi
+    fi
+    if command -v uv >/dev/null; then uv="$(command -v uv)"; else uv="$managed/uv"; fi
+    if [[ ! -x "$uv" ]]; then
+        mkdir -p "$managed"
+        installer="$(mktemp)"
+        if ! curl -fsSL --retry 3 https://astral.sh/uv/0.13.10/install.sh -o "$installer" || ! env UV_INSTALL_DIR="$managed" UV_NO_MODIFY_PATH=1 sh "$installer"; then
+            rm -f "$installer"
+            adwiser_fail "Could not install uv."
+        fi
+        rm -f "$installer"
+    fi
+    "$uv" python install 3.12 --no-bin
+    p="$("$uv" python find --managed-python 3.12)"
+    adwiser_python_ok "$p" || adwiser_fail "Managed Python 3.12 failed verification."
+    export PYTHON_BIN="$p"
+    export PATH="$(dirname "$p"):$PATH"
+    hash -r
+}
+
+# Check Node.js and npm.
+adwiser_node_ok() {
+
+    command -v node >/dev/null 2>&1 &&
+        command -v npm >/dev/null 2>&1 &&
+        node -e '
+process.exit(
+    Number(process.versions.node.split(".")[0]) >= 24
+    ? 0 : 1
+)
+' >/dev/null 2>&1 &&
+        npm --version >/dev/null 2>&1
+}
+
+# Use existing Node.js or ADWISER-managed Node.js.
+adwiser_use_node() {
+
+    if adwiser_node_ok; then
+        return 0
+    fi
+
+    export PATH="$HOME/.local/share/adwiser/node24/bin:$PATH"
+
+    hash -r
+
+    adwiser_node_ok
+}
+
+# Install Node.js 24 LTS locally for the current user.
+adwiser_install_node() (
+
+    set -Eeuo pipefail
+
+    local parent="$HOME/.local/share/adwiser"
+    local destination="$parent/node24"
+    local arch
+    local archive
+    local checksum
+    local version
+    local temp_dir
+
+    adwiser_approve "Download and install Node.js 24 LTS."
+
+    case "$(uname -m)" in
+        x86_64)  arch="x64" ;;
+        aarch64) arch="arm64" ;;
+        *) adwiser_fail "Unsupported Node.js architecture." ;;
+    esac
+
+    if [[ -e "$destination" ]]; then
+        adwiser_fail "Existing managed Node.js installation is invalid."
+    fi
+
+    mkdir -p "$parent"
+
+    temp_dir="$(mktemp -d "$parent/.node-install.XXXXXX")"
+
+    trap 'rm -rf -- "$temp_dir"' EXIT
+
+    cd "$temp_dir"
+
+    echo "Retrieving Node.js release information..."
+
+    curl -fsSL --retry 3 \
+        https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt \
+        -o SHASUMS256.txt
+
+    read -r checksum archive < <(
+        awk -v arch="$arch" '
+            $2 ~ ("^node-v24\\.[0-9]+\\.[0-9]+-linux-" arch "\\.tar\\.xz$") {
+                print $1, $2
+                exit
+            }
+        ' SHASUMS256.txt
+    )
+
+    [[ "$checksum" =~ ^[a-fA-F0-9]{64}$ ]] ||
+        adwiser_fail "Invalid Node.js release checksum."
+
+    version="${archive#node-}"
+    version="${version%-linux-${arch}.tar.xz}"
+
+    echo "Downloading Node.js $version..."
+
+    curl -fsSL --retry 3 \
+        "https://nodejs.org/dist/$version/$archive" \
+        -o "$archive"
+
+    echo "Verifying download checksum..."
+
+    printf '%s  %s\n' "$checksum" "$archive" |
+        sha256sum -c -
+
+    mkdir extracted
+
+    tar -xJf "$archive" \
+        -C extracted \
+        --strip-components=1
+
+    mv extracted "$destination"
+
+    "$destination/bin/node" --version
+
+    echo "Node.js installed successfully."
+
+)
+
+# Install and configure local Docker Engine.
+adwiser_prepare_docker() {
+
+    if ! command -v docker >/dev/null 2>&1; then
+
+        adwiser_apt_install docker.io
+
+    fi
+
+    # These installers expect a local Docker Engine.
+    if [[ -n "${DOCKER_HOST:-}" &&
+          "$DOCKER_HOST" != "unix:///var/run/docker.sock" ]]; then
+
+        adwiser_fail "Remote Docker endpoint detected."
+
+    fi
+
+    if [[ "$(docker context show)" != "default" ||
+          "$(docker context inspect default --format '{{.Endpoints.docker.Host}}')" != "unix:///var/run/docker.sock" ]]; then
+        adwiser_fail "Select the local default Docker context."
+    fi
+
+    if timeout 15s docker info >/dev/null 2>&1; then
+
+        echo "Docker is installed and accessible."
+        return 0
+
+    fi
+
+    # Start Docker if its service is stopped.
+    if ! systemctl is-active --quiet docker; then
+
+        adwiser_approve "Start the local Docker service."
+
+        sudo systemctl enable --now docker
+
+    fi
+
+    if timeout 15s docker info >/dev/null 2>&1; then
+
+        echo "Docker is accessible."
+        return 0
+
+    fi
+
+    # Confirm Docker works with administrator privileges.
+    if ! sudo timeout 15s docker \
+        --host unix:///var/run/docker.sock \
+        info >/dev/null 2>&1; then
+
+        adwiser_fail "Docker daemon is unavailable. Check systemctl status docker."
+
+    fi
+
+    local current_user
+    current_user="$(id -un)"
+
+    getent group docker >/dev/null ||
+        adwiser_fail "Docker group does not exist."
+
+    if [[ "$(stat -c '%G' /var/run/docker.sock)" != "docker" ]]; then
+        adwiser_fail "Unexpected Docker socket permissions."
+    fi
+
+    # Add user only if not already a group member.
+    if ! id -nG "$current_user" |
+        tr ' ' '\n' |
+        grep -qx docker; then
+
+        if [[ "${ADWISER_ALLOW_DOCKER_GROUP:-0}" != 1 ]]; then
+            adwiser_fail "Docker group access is root-equivalent. Re-run with ADWISER_ALLOW_DOCKER_GROUP=1 to authorize adding your user."
+        fi
+
+        sudo usermod -aG docker "$current_user"
+
+    fi
+
+    echo
+    echo "Docker permissions require a new login session."
+    echo "Execute:"
+    echo
+    echo "    newgrp docker"
+    echo "    bash install.sh"
+    echo
+    echo "Alternatively, log out and log back in."
+
+    exit 1
+}
+
+# Main prerequisite function.
+adwiser_prerequisites() {
+
+    local role="${1:-}"
+    local packages=()
+
+    if [[ "$EUID" -eq 0 ]]; then
+        adwiser_fail "Run install.sh as a normal user, not with sudo."
+    fi
+
+    case "$role" in
+        generator|ingestion|backend|dashboard) ;;
+        *) adwiser_fail "Invalid repository role: $role" ;;
+    esac
+
+    echo
+    echo "======================================"
+    echo " ADWISER System Prerequisites"
+    echo " Repository: $role"
+    echo "======================================"
+
+    # Common prerequisites.
+    command -v git >/dev/null 2>&1 ||
+        packages+=(git)
+
+    command -v flock >/dev/null 2>&1 ||
+        packages+=(util-linux)
+
+    adwiser_ubuntu_ok || adwiser_fail "This installer targets Ubuntu."
+
+    # Download and TLS tools, also needed for managed Python.
+    command -v curl >/dev/null 2>&1 || packages+=(curl)
+    if ! dpkg-query -W -f='${Status}' ca-certificates 2>/dev/null | grep -q 'install ok installed'; then
+        packages+=(ca-certificates)
+    fi
+
+    # Node.js extraction dependency.
+    if [[ "$role" == "dashboard" ]]; then
+
+        if ! adwiser_use_node; then
+
+            command -v xz >/dev/null 2>&1 ||
+                packages+=(xz-utils)
+
+        fi
+
+    fi
+
+    # Install missing system dependencies.
+    if (( ${#packages[@]} > 0 )); then
+
+        adwiser_apt_install "${packages[@]}"
+
+    else
+
+        echo "Required system packages already available."
+
+    fi
+
+    # Verify Python.
+    if [[ "$role" != "dashboard" ]]; then
+
+        adwiser_prepare_python
+        "$PYTHON_BIN" --version
+        # Do not silently reuse a virtualenv from a different Python release.
+        if [[ -d .venv ]] && ! adwiser_python_ok .venv/bin/python; then
+            adwiser_fail "Existing .venv is incompatible; stop the service, rename .venv, then rerun install.sh."
+        fi
+
+    fi
+
+    # Docker is required by ingestion and backend.
+    if [[ "$role" == "ingestion" ||
+          "$role" == "backend" ]]; then
+
+        adwiser_prepare_docker
+
+        docker --version
+
+    fi
+
+    # Node.js is required by dashboard.
+    if [[ "$role" == "dashboard" ]]; then
+
+        if ! adwiser_use_node; then
+
+            adwiser_install_node
+
+            adwiser_use_node ||
+                adwiser_fail "Node.js installation verification failed."
+
+        fi
+
+        echo "Node.js: $(node --version)"
+        echo "npm: $(npm --version)"
+
+    fi
+
+    echo
+    echo "All system prerequisites verified."
+    echo "======================================"
+    echo
+}
+
 
 adwiser_prerequisites backend
 
@@ -35,7 +403,7 @@ done
 docker info >/dev/null
 
 for file in requirements.txt .env.example \
-    app/main.py app/utils/create_admin.py; do
+    app/main.py app/auth.py; do
 
     if [[ ! -f "$file" ]]; then
         echo "ERROR: Missing $file"
@@ -104,30 +472,33 @@ IMAGE = "postgres:17"
 VOLUME = "adwiser-postgres-data"
 DATA_DIR = "/var/lib/postgresql/data"
 
-DB_NAME = "adwiser_config"
+DB_NAME = "adwiser_config_v3"
 DB_USER = "adwiser"
 DB_HOST = "127.0.0.1"
 DB_PORT = 5433
 
-FLOOR_MIGRATION = "008_pilot_demo_floor.sql"
 
 # Reviewed migration checksums for safe adoption
 # of the original manually installed backend.
 REVIEWED = {
+    "011_physical_ap_location.sql": "22e3ba1774ca4e44e85f4e5c784b529ef716f5f3de6287c7c6b6271ce1c7f04f",
+    "010_physical_ap.sql": "cf0a8e9076b8e4a5ba9c3d5e5ab1d348d9902d4420d78f2012da0c6174816d2b",
     "001_inventory.sql":
-        "1333a13c95d83b24f2a3e4948af20ac18b0b3c6f60d0a26aa1fd8ee0e1d55fc2",
+        "ced47c8490e6003d7e004d634f05f7b752ee64b6a42c8f881a0f395793d1f147",
     "002_authentication.sql":
-        "901764c91ade54589ca765833b6f834277eb5b4397055fc4a485d2b2cd2013",
+        "901764c91ade54589ca765833b6f834277eb5b4397055fc4a485d2b2b2cd2013",
     "003_sessions.sql":
         "5cbb8b5b287afbb302dfa053e7373bab00ccd30f267fc839018ba6c2180d74dc",
     "004_audit_alert_base.sql":
-        "1d89940be20289412472799c506979cf4fb1a4c7cf0440f04bf2d0235ca46f82",
+        "4c586bfcc243d2212319093816e9c882bb97d31dbd6cb9ad5df196e7b8f325f6",
     "005_notes_schedule.sql":
         "aa9187d0039503217b70d315e33f9999e2a10a731b370b826565191204b412fc",
     "006_alert_rules.sql":
         "d29261d7d516accc87ce7debe9d5fd9d3911f8b2e0630106b840ec588b276a18",
     "007_login_throttle.sql":
         "1f995d47536a2f984cf22c05e213dd8565847761ffe7d41d794c6f646acd0fb1",
+    "008_pilot_demo_floor.sql":
+        "575b910edc79b7db1c09240074be8fbefc495ada484f3c73ed6dac2f4c88ac59",
     "009_schedule_run_identity.sql":
         "23e60d4c7400cc25ec75936a74eb9af8296feae35e4a02b82916e5d0b4eef803",
 }
@@ -195,6 +566,9 @@ influx_token = ingestion.get("INFLUXDB3_AUTH_TOKEN")
 
 if not influx_url or not influx_database:
     sys.exit("ERROR: Missing InfluxDB configuration.")
+
+if influx_database != "adwiser_raw_v3":
+    sys.exit("ERROR: Expected InfluxDB database adwiser_raw_v3.")
 
 if not valid_secret(influx_token):
     sys.exit("ERROR: Invalid ingestion token.")
@@ -354,7 +728,7 @@ else:
     print("Reusing existing PostgreSQL container.")
 
 
-async def connect_postgres():
+async def connect_postgres(database=DB_NAME):
 
     deadline = time.monotonic() + 60
 
@@ -366,7 +740,7 @@ async def connect_postgres():
                 port=DB_PORT,
                 user=DB_USER,
                 password=pg_password,
-                database=DB_NAME,
+                database=database,
                 timeout=5,
             )
 
@@ -417,30 +791,15 @@ async def migrate(conn):
                 "Expected SQL migrations are missing."
             )
 
+        for file in files:
+            checksum = hashlib.sha256(file.read_bytes()).hexdigest()
+            if REVIEWED.get(file.name) != checksum:
+                raise RuntimeError(f"Unreviewed migration: {file.name}")
+
         if existing_schema and not ledger_exists:
-
-            if not adopt_existing:
-                raise RuntimeError(
-                    "Existing manual installation detected. "
-                    "Back up PostgreSQL and run "
-                    "bash install.sh --adopt-existing"
-                )
-
-            # Only replay migrations reviewed for adoption
-            for file in files:
-
-                if file.name == FLOOR_MIGRATION:
-                    continue
-
-                checksum = hashlib.sha256(
-                    file.read_bytes()
-                ).hexdigest()
-
-                if REVIEWED.get(file.name) != checksum:
-                    raise RuntimeError(
-                        f"Unreviewed migration: {file.name}. "
-                        "Review before adopting existing data."
-                    )
+            raise RuntimeError(
+                "Existing untracked database requires schema verification."
+            )
 
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS
@@ -454,9 +813,6 @@ async def migrate(conn):
         for file in files:
 
             # Demo floor requires synchronized inventory
-            if file.name == FLOOR_MIGRATION:
-                print("Deferred:", file.name)
-                continue
 
             raw = file.read_bytes()
 
@@ -539,6 +895,22 @@ async def setup():
 
     print("InfluxDB connection successful.")
 
+    maintenance = await connect_postgres("postgres")
+    try:
+        await maintenance.execute(
+            "SELECT pg_advisory_lock(729318640)"
+        )
+        exists = await maintenance.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname=$1)",
+            DB_NAME
+        )
+        if not exists:
+            await maintenance.execute(
+                "CREATE DATABASE adwiser_config_v3"
+            )
+    finally:
+        await maintenance.close()
+
     conn = await connect_postgres()
 
     try:
@@ -602,7 +974,7 @@ if [[ "$(cat .adwiser-runtime/admin-required)" == "yes" ]]; then
 
     echo "Creating initial Super Admin account..."
 
-    .venv/bin/python -m app.utils.create_admin
+    .venv/bin/python -m app.auth
 
 else
     echo "Active Super Admin already exists."
@@ -611,7 +983,7 @@ fi
 
 # Verify the administrator exists
 ADMIN_OK="$(docker exec adwiser-postgres \
-    psql -U adwiser -d adwiser_config -At \
+    psql -U adwiser -d adwiser_config_v3 -At \
     -c "SELECT EXISTS (
         SELECT 1 FROM app_user
         WHERE role='superadmin' AND active=true
@@ -630,9 +1002,8 @@ echo " Backend installation successful!"
 echo "======================================"
 echo
 echo "PostgreSQL: 127.0.0.1:5433"
-echo "Database: adwiser_config"
+echo "Database: adwiser_config_v3"
 echo "API: http://127.0.0.1:3001"
 echo
 echo "Start backend: bash start.sh"
-echo "Start demo:    bash start.sh --demo-floor"
 echo "Stop backend:  bash stop.sh"
