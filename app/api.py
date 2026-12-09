@@ -6599,6 +6599,141 @@ scheduler_router = APIRouter(
 )
 
 
+
+async def fetch_schedule_metadata(
+    influx, site, limit=100, version=None, run_id=None
+):
+    from datetime import datetime, timezone, timedelta
+    from app.db import InfluxQueryError, influx_time_filter
+
+    upper = datetime.now(timezone.utc)
+    earliest = upper - timedelta(days=7)
+    span = timedelta(minutes=30)
+
+    columns = (
+        "time,run_id,schedule_ver,trigger,"
+        "superframe_us,slot_us,total_slots,"
+        "n_aps,n_flows,alloc_pct,used_pct"
+    )
+
+    filters = f"site_id={literal(site)}"
+
+    if version is not None:
+        filters += f" AND schedule_ver={version}"
+
+    if run_id is not None:
+        filters += f" AND run_id={literal(run_id)}"
+
+    records = {}
+
+    for _ in range(256):
+
+        if upper <= earliest or len(records) >= limit:
+            return list(records.values())[:limit]
+
+        lower = max(earliest, upper - span)
+
+        for attempt in range(25):
+
+            where = (
+                f"{filters} AND "
+                f"{influx_time_filter(lower, upper)}"
+            )
+
+            sql = f"""
+                SELECT {columns}
+                FROM (
+                    SELECT {columns},
+                        ROW_NUMBER() OVER (
+                            PARTITION BY run_id, schedule_ver
+                            ORDER BY time DESC
+                        ) AS rn
+                    FROM schedule_snapshot
+                    WHERE {where}
+                ) AS ranked
+                WHERE rn=1
+                ORDER BY time DESC, run_id DESC,
+                         schedule_ver DESC
+                LIMIT {limit}
+            """
+
+            try:
+                rows = await query_influx(influx, sql)
+                break
+
+            except InfluxQueryError as exc:
+
+                if (
+                    not exc.file_limit
+                    or upper - lower <= timedelta(milliseconds=1)
+                ):
+                    raise
+
+                lower = upper - (upper - lower) / 2
+
+        else:
+            raise RuntimeError(
+                "Schedule query split limit exceeded"
+            )
+
+        for row in rows:
+
+            key = (
+                row['run_id'],
+                row['schedule_ver']
+            )
+
+            if key not in records:
+
+                row['computed_at'] = row['time']
+                records[key] = row
+
+        span = min(
+            (upper - lower) * 2,
+            timedelta(hours=6)
+        )
+
+        upper = lower
+
+    if upper <= earliest or len(records) >= limit:
+        return list(records.values())[:limit]
+
+    raise AuthError(
+        503,
+        'INTERNAL_ERROR',
+        'Schedule history query budget exceeded.'
+    )
+
+
+async def fetch_schedule_allocations(influx, site, selected):
+
+    from app.db import influx_time, parse_timestamp
+    from app.workers import validate_snapshot
+
+    timestamp = influx_time(
+        parse_timestamp(selected['time'])
+    )
+
+    rows = await query_influx(influx, f"""
+        SELECT *
+        FROM schedule_snapshot
+        WHERE site_id={literal(site)}
+          AND run_id={literal(selected['run_id'])}
+          AND schedule_ver={int(selected['schedule_ver'])}
+          AND time={timestamp}
+        LIMIT 1
+    """)
+
+    if not rows:
+        raise AuthError(
+            404,
+            'NOT_FOUND',
+            'Schedule snapshot is no longer available.'
+        )
+
+    return validate_snapshot(rows[0])
+
+
 @scheduler_router.get('/scheduler')
 async def scheduler(
     request: Request,
@@ -6625,14 +6760,11 @@ async def scheduler(
 
     step = w['bucketS']
 
-    # Retrieve stored schedule versions.
-    versions = await db.fetch('''
-        SELECT *
-        FROM schedule_version
-        WHERE site_id=$1
-        ORDER BY computed_at DESC
-        LIMIT 100
-    ''', site)
+
+    # Read schedule metadata directly from InfluxDB.
+    versions = await fetch_schedule_metadata(
+        influx, site
+    )
 
     selected = versions[0] if versions else None
 
@@ -6640,6 +6772,9 @@ async def scheduler(
 
         try:
             ver = int(p['version'])
+
+            if not 0 <= ver <= 9223372036854775807:
+                raise ValueError
 
         except ValueError:
             raise AuthError(
@@ -6660,10 +6795,32 @@ async def scheduler(
         )
 
         if selected is None:
+
+            matches = await fetch_schedule_metadata(
+                influx,
+                site,
+                limit=1,
+                version=ver,
+                run_id=p.get('runId')
+            )
+
+            selected = matches[0] if matches else None
+
+        if selected is None:
             raise AuthError(
                 404, 'NOT_FOUND',
                 'Schedule version not found.'
             )
+
+    if selected is not None:
+
+        selected = dict(selected)
+
+        selected['allocations'] = (
+            await fetch_schedule_allocations(
+                influx, site, selected
+            )
+        )
 
     # Retrieve scheduling performance.
     stats = await query_influx(influx, f'''
@@ -7158,7 +7315,7 @@ async def scheduler(
                 'Selected schedule',
                 f"v{selected['schedule_ver']}"
                 if selected else None,
-                'Stored detailed snapshot'
+                'InfluxDB detailed snapshot'
             ),
 
             (

@@ -47,7 +47,6 @@ from app.workers import run_association_sync
 
 from app.workers import run_alert_evaluator
 
-from app.workers import run_schedule_sync
 
 
 # -------------------------------------------------------
@@ -123,11 +122,6 @@ async def lifespan(app: FastAPI):
                             pool, client, stop_event
                         )
                     ),
-                    asyncio.create_task(
-                        run_schedule_sync(
-                            pool, client, stop_event
-                        )
-                    )
                 ]
 
             logger.info("ADWISER backend ready")
