@@ -43,6 +43,7 @@ from app.db import create_client, check_influx
 # Background workers.
 
 from app.workers import run_inventory_sync
+from app.workers import run_association_sync
 
 from app.workers import run_alert_evaluator
 
@@ -106,6 +107,11 @@ async def lifespan(app: FastAPI):
             if config.ENABLE_BACKGROUND_WORKERS:
 
                 workers = [
+                    asyncio.create_task(
+                        run_association_sync(
+                            pool, client, stop_event
+                        )
+                    ),
                     asyncio.create_task(
                         run_inventory_sync(
                             pool, client, stop_event,

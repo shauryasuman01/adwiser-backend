@@ -481,6 +481,8 @@ DB_PORT = 5433
 # Reviewed migration checksums for safe adoption
 # of the original manually installed backend.
 REVIEWED = {
+    "013_architecture_upgrade.sql": "ba845f11e8a4a6b4379f5e30d796b0c4c2ba1c901d9ef1cf3fd1f440c4910fb8",
+    "012_client_lifecycle.sql": "25c2bd313745d17774b91a781bb49b714a4933965c1bd98effd6abd0adadd9d5",
     "011_physical_ap_location.sql": "22e3ba1774ca4e44e85f4e5c784b529ef716f5f3de6287c7c6b6271ce1c7f04f",
     "010_physical_ap.sql": "cf0a8e9076b8e4a5ba9c3d5e5ab1d348d9902d4420d78f2012da0c6174816d2b",
     "001_inventory.sql":

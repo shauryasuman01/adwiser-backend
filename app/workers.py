@@ -119,90 +119,345 @@ def validate_snapshot(row):
     return allocations
 
 
-async def sync_schedule_once(pool, influx, after=None):
-    """Persist new snapshots and return ``(insert_count, newest_timestamp)``.
+async def persist_schedule_rows(conn, rows):
 
-    The first call reads a bounded recovery window. Later calls use the last
-    observed Influx timestamp, avoiding repeated transfer and JSON decoding of
-    the large allocation payloads.
-    """
-    condition = ''
-    if after is not None:
-        value = after.isoformat().replace('+00:00', 'Z').replace("'", "''")
-        condition = f" WHERE time > timestamp '{value}'"
-    rows = await query_influx(
-        influx, f'SELECT * FROM schedule_snapshot{condition} ORDER BY time DESC LIMIT 300')
+    if not rows:
+        return 0
+
+    # Avoid processing schedules that already exist.
+    existing = {
+        (r['site_id'], r['run_id'], r['schedule_ver'])
+        for r in await conn.fetch("""
+            SELECT v.site_id, v.run_id, v.schedule_ver
+            FROM schedule_version v
+            JOIN unnest(
+                $1::text[],
+                $2::text[],
+                $3::bigint[]
+            ) AS k(site_id, run_id, schedule_ver)
+            ON v.site_id = k.site_id
+            AND v.run_id = k.run_id
+            AND v.schedule_ver = k.schedule_ver
+        """,
+            [r['site_id'] for r in rows],
+            [r['run_id'] for r in rows],
+            [int(r['schedule_ver']) for r in rows]
+        )
+    }
+
     inserted = 0
+    inventory = {}
+
+    for row in reversed(rows):
+
+        site = row['site_id']
+        run = row['run_id']
+        version = int(row['schedule_ver'])
+
+        key = (site, run, version)
+
+        if key in existing:
+            continue
+
+        allocations = validate_snapshot(row)
+
+        if site not in inventory:
+
+            aps = {
+                r['bssid']
+                for r in await conn.fetch("""
+                    SELECT bssid::text AS bssid
+                    FROM ap
+                    WHERE site_id = $1
+                """, site)
+            }
+
+            flows = {
+                r['flow_id']: r['direction']
+                for r in await conn.fetch("""
+                    SELECT flow_id, direction
+                    FROM flow
+                    WHERE site_id = $1
+                """, site)
+            }
+
+            inventory[site] = (aps, flows)
+
+        aps, flows = inventory[site]
+
+        if any(
+            a['bssid'] not in aps
+            or flows.get(a['flow_id']) != a['direction']
+            for a in allocations
+        ):
+            raise ValueError(
+                f"Unregistered schedule inventory: {key}"
+            )
+
+        payload = json.dumps(
+            allocations,
+            separators=(',', ':')
+        )
+
+        result = await conn.execute("""
+            INSERT INTO schedule_version (
+                schedule_ver,
+                run_id,
+                site_id,
+                computed_at,
+                trigger,
+                superframe_us,
+                slot_us,
+                total_slots,
+                n_aps,
+                n_flows,
+                alloc_pct,
+                used_pct,
+                allocations,
+                metadata_bytes
+            )
+            VALUES (
+                $1,$2,$3,$4,$5,$6,$7,
+                $8,$9,$10,$11,$12,$13::jsonb,$14
+            )
+            ON CONFLICT (
+                site_id, run_id, schedule_ver
+            ) DO NOTHING
+        """,
+            version,
+            run,
+            site,
+            parse_timestamp(row['time']),
+            row['trigger'],
+            int(row['superframe_us']),
+            int(row['slot_us']),
+            int(row['total_slots']),
+            int(row['n_aps']),
+            int(row['n_flows']),
+            float(row['alloc_pct']),
+            float(row['used_pct']),
+            payload,
+            len(payload.encode())
+        )
+
+        inserted += int(result == 'INSERT 0 1')
+        existing.add(key)
+
+    return inserted
+
+
+async def sync_schedule_once(pool, influx, replay=False):
+
+    from datetime import datetime, timezone, timedelta
+    from app.db import (
+        query_influx_window,
+        influx_time_filter
+    )
+
+    now = datetime.now(timezone.utc)
+
+    frontier = now - timedelta(seconds=5)
+    retention_start = now - timedelta(days=7)
+
+    def build_sql(start, end):
+
+        where = influx_time_filter(start, end)
+
+        return (
+            "SELECT * FROM schedule_snapshot "
+            f"WHERE {where} "
+            "ORDER BY time DESC LIMIT 301"
+        )
+
     async with pool.acquire() as conn:
         async with conn.transaction():
-            inventory={}
-            for row in reversed(rows):
-                allocations = validate_snapshot(row)
-                site=row['site_id']
-                if site not in inventory:
-                    aps = {
-                        r['bssid']
-                        for r in await conn.fetch(
-                            '''SELECT bssid::text AS bssid
-                               FROM ap
-                               WHERE site_id=$1
-                               AND retired_at IS NULL''',
-                            site
-                        )
-                    }
 
-                    flows = {
-                        r['flow_id']: r['direction']
-                        for r in await conn.fetch(
-                            '''SELECT flow_id, direction
-                               FROM flow
-                               WHERE site_id=$1
-                               AND retired_at IS NULL''',
-                            site
-                        )
-                    }
+            # Prevent concurrent synchronization workers.
+            locked = await conn.fetchval(
+                'SELECT pg_try_advisory_xact_lock(417392013)'
+            )
 
-                    inventory[site] = (aps, flows)
+            if not locked:
+                return 0, None
 
-                aps, flows = inventory[site]
+            checkpoint = await conn.fetchval("""
+                SELECT covered_until
+                FROM sync_checkpoint
+                WHERE stream = 'schedule_snapshot'
+            """)
 
-                if any(
-                    a['bssid'] not in aps
-                    or flows.get(a['flow_id']) != a['direction']
-                    for a in allocations
-                ):
-                    logger.warning(
-                        'Schedule references unregistered inventory: %s',
-                        site
+            if checkpoint is None:
+
+                if replay:
+                    return 0, None
+
+                previous = await conn.fetchval("""
+                    SELECT MIN(COALESCE(
+                        latest, $1::timestamptz
+                    ))
+                    FROM (
+                        SELECT s.site_id,
+                               MAX(v.computed_at) AS latest
+                        FROM site s
+                        LEFT JOIN schedule_version v
+                            ON v.site_id = s.site_id
+                        GROUP BY s.site_id
+                    ) AS history
+                """, retention_start)
+
+                checkpoint = (
+                    previous - timedelta(seconds=120)
+                    if previous is not None
+                    else retention_start
+                )
+
+            if replay:
+
+                # Replay only after normal recovery catches up.
+                if frontier - checkpoint > timedelta(seconds=15):
+                    return 0, checkpoint
+
+                lower = max(
+                    retention_start,
+                    checkpoint - timedelta(seconds=120)
+                )
+
+                upper = min(checkpoint, frontier)
+
+                inserted = 0
+
+                for _ in range(16):
+
+                    if lower >= upper:
+                        return inserted, checkpoint
+
+                    rows, covered_end = await query_influx_window(
+                        influx,
+                        lower,
+                        upper,
+                        build_sql,
+                        max_rows=300
                     )
-                    return inserted, after
-                payload=json.dumps(allocations,separators=(',',':'))
-                result=await conn.execute('''INSERT INTO schedule_version(
-                  schedule_ver,run_id,site_id,computed_at,trigger,superframe_us,slot_us,total_slots,
-                  n_aps,n_flows,alloc_pct,used_pct,allocations,metadata_bytes)
-                  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14)
-                  ON CONFLICT(site_id,run_id,schedule_ver) DO NOTHING''',
-                  int(row['schedule_ver']),row['run_id'],site,parse_timestamp(row['time']),row['trigger'],
-                  int(row['superframe_us']),int(row['slot_us']),int(row['total_slots']),int(row['n_aps']),
-                  int(row['n_flows']),float(row['alloc_pct']),float(row['used_pct']),payload,len(payload.encode()))
-                inserted += result.endswith('1')
-    newest = max((parse_timestamp(row['time']) for row in rows), default=after)
-    return inserted, newest
+
+                    inserted += await persist_schedule_rows(
+                        conn, rows
+                    )
+
+                    lower = covered_end
+
+                if lower < upper:
+                    raise RuntimeError(
+                        "Schedule replay exceeded batch limit"
+                    )
+
+                return inserted, checkpoint
+
+            # Normal forward synchronization.
+            lower = max(checkpoint, retention_start)
+
+            if checkpoint < retention_start:
+                logger.warning(
+                    "Schedule checkpoint outside retained history"
+                )
+
+            if lower >= frontier:
+                return 0, checkpoint
+
+            upper = min(
+                lower + timedelta(minutes=30),
+                frontier
+            )
+
+            rows, covered_end = await query_influx_window(
+                influx,
+                lower,
+                upper,
+                build_sql,
+                max_rows=300
+            )
+
+            inserted = await persist_schedule_rows(
+                conn, rows
+            )
+
+            # Records and checkpoint commit together.
+            await conn.execute("""
+                INSERT INTO sync_checkpoint (
+                    stream, covered_until, updated_at
+                )
+                VALUES (
+                    'schedule_snapshot', $1, NOW()
+                )
+                ON CONFLICT (stream)
+                DO UPDATE SET
+                    covered_until = EXCLUDED.covered_until,
+                    updated_at = NOW()
+            """, covered_end)
+
+            return inserted, covered_end
 
 
-async def run_schedule_sync(pool,influx,stop_event,interval_s=2):
-    """Periodically copy new sampled snapshots until shutdown."""
-    logger.info('Schedule metadata worker started')
-    cursor = None
+async def run_schedule_sync(
+    pool, influx, stop_event, interval_s=2
+):
+
+    logger.info(
+        'Schedule metadata worker started with persistent checkpoint'
+    )
+
+    loop = asyncio.get_running_loop()
+    next_replay = loop.time() + 60
+
     while not stop_event.is_set():
+
         try:
-            count,cursor=await sync_schedule_once(pool,influx,cursor)
-            if count: logger.info('Persisted %s schedule snapshot(s)',count)
+
+            count, cursor = await sync_schedule_once(
+                pool, influx
+            )
+
+            if count:
+                logger.info(
+                    'Persisted %s schedule snapshot(s)',
+                    count
+                )
+
         except Exception:
-            logger.exception('Schedule metadata synchronisation failed')
-        try: await asyncio.wait_for(stop_event.wait(),interval_s)
-        except asyncio.TimeoutError: pass
+            logger.exception(
+                'Schedule metadata synchronisation failed'
+            )
+
+        if loop.time() >= next_replay:
+
+            try:
+
+                count, _ = await sync_schedule_once(
+                    pool, influx, replay=True
+                )
+
+                if count:
+                    logger.info(
+                        'Recovered %s delayed schedule snapshot(s)',
+                        count
+                    )
+
+            except Exception:
+                logger.exception(
+                    'Schedule replay failed'
+                )
+
+            next_replay = loop.time() + 60
+
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(),
+                interval_s
+            )
+        except asyncio.TimeoutError:
+            pass
+
     logger.info('Schedule metadata worker stopped')
+
 
 
 # === workers/alert_evaluator ===
@@ -318,3 +573,335 @@ async def run_alert_evaluator(pool,influx,stop_event,interval_s=10):
         except Exception:logger.exception('Alert evaluation failed')
         try:await asyncio.wait_for(stop_event.wait(),interval_s)
         except asyncio.TimeoutError:pass
+
+
+# === station association lifecycle ===
+
+from datetime import datetime, timezone, timedelta
+
+
+async def sync_associations_once(pool, influx):
+
+    from app.api import (
+        now_ms,
+        predicate,
+        radio_query,
+        observed_memberships
+    )
+
+    sites = await pool.fetch(
+        "SELECT site_id FROM site ORDER BY site_id"
+    )
+
+    for item in sites:
+
+        site = item['site_id']
+
+        inventory = await pool.fetch("""
+            SELECT bssid::text AS bssid,
+                   base_mac::text AS base_mac
+            FROM ap
+            WHERE site_id=$1
+              AND retired_at IS NULL
+        """, site)
+
+        devices = {
+            r['bssid']: r['base_mac']
+            for r in inventory
+        }
+
+        now = now_ms()
+
+        try:
+            reports = await query_influx(
+                influx,
+                radio_query(
+                    predicate(site, now-10000, now)
+                )
+            )
+
+        except Exception:
+            logger.warning(
+                'Association telemetry unavailable: %s',
+                site
+            )
+            reports = []
+
+        now = now_ms()
+
+        memberships, ambiguous, _, complete, report_times = (
+            observed_memberships(reports, devices, now)
+        )
+
+        observed_at = datetime.fromtimestamp(
+            now / 1000, timezone.utc
+        )
+
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+
+                if not await conn.fetchval(
+                    'SELECT pg_try_advisory_xact_lock(417392012)'
+                ):
+                    continue
+
+                clients = await conn.fetch("""
+                    SELECT mac::text AS mac
+                    FROM client
+                    WHERE site_id=$1
+                """, site)
+
+                previous = {
+                    r['mac']: r
+                    for r in await conn.fetch("""
+                        SELECT status,
+                               mac::text AS mac,
+                               bssid::text AS bssid,
+                               base_mac::text AS base_mac,
+                               observed_since,
+                               last_confirmed_at,
+                               checked_at
+                        FROM client_association_state
+                        WHERE site_id=$1
+                    """, site)
+                }
+
+                updates = []
+                events = []
+
+                def event(mac, kind, message, details, when):
+
+                    events.append((
+                        'evt-' + uuid.uuid4().hex,
+                        site,
+                        when,
+                        kind,
+                        mac,
+                        message,
+                        json.dumps({
+                            'source': 'association_snapshot',
+                            'timestamp_kind': 'observed',
+                            **details
+                        })
+                    ))
+
+                for client in clients:
+
+                    mac = client['mac']
+                    old = previous.get(mac)
+
+                    if old and old['checked_at'] >= observed_at:
+                        continue
+
+                    before = old['status'] if old else 'Unknown'
+                    old_bssid = old['bssid'] if old else None
+                    old_base = old['base_mac'] if old else None
+
+                    # Do not claim continuous observation
+                    # across an interruption of the worker.
+                    if (
+                        old
+                        and before != 'Unknown'
+                        and observed_at - old['checked_at']
+                            > timedelta(seconds=3)
+                    ):
+
+                        event(
+                            mac,
+                            'association_unknown',
+                            'Association observation interrupted',
+                            {
+                                'from_bssid': old_bssid,
+                                'from_base_mac': old_base
+                            },
+                            old['checked_at']
+                                + timedelta(seconds=3)
+                        )
+
+                        before = 'Unknown'
+
+                    bssid = memberships.get(mac)
+                    base = devices.get(bssid)
+
+                    if bssid is not None:
+                        current = 'Connected'
+                        evidence = report_times[bssid]
+
+                    elif complete and mac not in ambiguous:
+                        current = 'Disconnected'
+                        evidence = min(report_times.values())
+
+                    else:
+                        current = 'Unknown'
+                        evidence = None
+
+                    last_confirmed = (
+                        datetime.fromtimestamp(
+                            evidence / 1000, timezone.utc
+                        )
+                        if evidence is not None
+                        else old['last_confirmed_at'] if old
+                        else None
+                    )
+
+                    same = (
+                        current == before
+                        and (
+                            current != 'Connected'
+                            or bssid == old_bssid
+                        )
+                    )
+
+                    observed_since = None
+
+                    if current == 'Connected':
+
+                        observed_since = (
+                            old['observed_since']
+                            if same and old
+                            else observed_at
+                        )
+
+                    details = {
+                        'status': current,
+                        'bssid': bssid,
+                        'base_mac': base,
+                        'from_bssid': old_bssid,
+                        'from_base_mac': old_base,
+                        'to_bssid': bssid,
+                        'to_base_mac': base,
+                        'sample_time': evidence
+                    }
+
+                    if not same:
+
+                        if current == 'Unknown':
+
+                            event(
+                                mac,
+                                'association_unknown',
+                                'Association could not be confirmed',
+                                details,
+                                observed_at
+                            )
+
+                        elif (
+                            before == 'Connected'
+                            and current == 'Connected'
+                        ):
+
+                            event(
+                                mac,
+                                'roam',
+                                'BSSID change observed',
+                                details,
+                                observed_at
+                            )
+
+                        elif (
+                            before == 'Connected'
+                            and current == 'Disconnected'
+                        ):
+
+                            event(
+                                mac,
+                                'disassociation',
+                                'Station absence observed',
+                                details,
+                                observed_at
+                            )
+
+                        elif (
+                            before == 'Disconnected'
+                            and current == 'Connected'
+                        ):
+
+                            event(
+                                mac,
+                                'association',
+                                'Station association observed',
+                                details,
+                                observed_at
+                            )
+
+                        else:
+
+                            event(
+                                mac,
+                                'association_observed',
+                                'Station state observed',
+                                details,
+                                observed_at
+                            )
+
+                    updates.append((
+                        site, mac, current,
+                        bssid, base,
+                        observed_since,
+                        last_confirmed,
+                        observed_at
+                    ))
+
+                await conn.executemany("""
+                    INSERT INTO client_association_state (
+                        site_id, mac, status,
+                        bssid, base_mac,
+                        observed_since,
+                        last_confirmed_at,
+                        checked_at
+                    )
+                    VALUES (
+                        $1, $2::text::macaddr, $3,
+                        $4::text::macaddr,
+                        $5::text::macaddr,
+                        $6, $7, $8
+                    )
+                    ON CONFLICT (site_id, mac)
+                    DO UPDATE SET
+                        status = EXCLUDED.status,
+                        bssid = EXCLUDED.bssid,
+                        base_mac = EXCLUDED.base_mac,
+                        observed_since = EXCLUDED.observed_since,
+                        last_confirmed_at = EXCLUDED.last_confirmed_at,
+                        checked_at = EXCLUDED.checked_at
+                """, updates)
+
+                await conn.executemany("""
+                    INSERT INTO event (
+                        event_id, site_id, ts, type,
+                        severity, entity_type,
+                        entity_id, message, details
+                    )
+                    VALUES (
+                        $1,$2,$3,$4,'info','client',
+                        $5,$6,$7::jsonb
+                    )
+                """, events)
+
+
+async def run_association_sync(
+    pool, influx, stop_event, interval_s=1
+):
+
+    logger.info('Association lifecycle worker started')
+
+    while not stop_event.is_set():
+
+        try:
+            await sync_associations_once(pool, influx)
+
+        except Exception:
+            logger.exception(
+                'Association lifecycle synchronisation failed'
+            )
+
+        try:
+            await asyncio.wait_for(
+                stop_event.wait(),
+                timeout=interval_s
+            )
+
+        except asyncio.TimeoutError:
+            pass
+
+    logger.info('Association lifecycle worker stopped')

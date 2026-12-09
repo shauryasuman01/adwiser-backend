@@ -1179,37 +1179,104 @@ async def overview(
         if schedules else None
     )
 
-    ap_context = []
 
-    if offline:
-        ap_context.append(f'{len(offline)} offline')
+    # Count physical APs independently of BSSIDs.
+    physical_inventory = await db.fetch("""
+        SELECT base_mac::text AS base_mac
+        FROM physical_ap
+        WHERE site_id = $1
+    """, site)
 
-    if unknown:
-        ap_context.append(f'{len(unknown)} unknown/stale')
+    groups = {
+        row['base_mac']: []
+        for row in physical_inventory
+    }
 
-    # --------------------------------------------------
-    # 11. Construct KPI cards
-    # --------------------------------------------------
+    unmapped = 0
+
+    for a in per_ap:
+        base_mac = a.get('baseMac')
+
+        if base_mac in groups:
+            groups[base_mac].append(
+                a['status']['label']
+            )
+        else:
+            unmapped += 1
+
+    physical_online = 0
+    physical_offline = 0
+    physical_unknown = 0
+    physical_degraded = 0
+
+    for states in groups.values():
+        if any(
+            state in ('Healthy', 'Degraded')
+            for state in states
+        ):
+            physical_online += 1
+
+            if not all(
+                state == 'Healthy'
+                for state in states
+            ):
+                physical_degraded += 1
+
+        elif states and all(
+            state == 'Offline'
+            for state in states
+        ):
+            physical_offline += 1
+
+        else:
+            physical_unknown += 1
+
+    physical_total = len(groups)
+
+    ap_context = [
+        f'{online}/{len(aps)} Radios online'
+    ]
+
+    if physical_offline:
+        ap_context.append(
+            f'{physical_offline} APs offline'
+        )
+
+    if physical_degraded:
+        ap_context.append(
+            f'{physical_degraded} APs degraded'
+        )
+
+    if physical_unknown:
+        ap_context.append(
+            f'{physical_unknown} APs unknown/stale'
+        )
+
+    if unmapped:
+        ap_context.append(
+            f'{unmapped} unmapped BSSIDs'
+        )
 
     kpis = [
 
         kpi(
             'a',
-            'APs online',
-            f'{online} / {len(aps)}',
+            'Physical APs online',
+            f'{physical_online} / {physical_total}',
 
-            '; '.join(ap_context)
-            or (
-                'All registered APs online'
-                if aps else 'No registered APs'
-            ),
+            '; '.join(ap_context),
 
             'warn'
-            if offline or unknown
-            else 'good' if aps
+            if (
+                physical_offline
+                or physical_unknown
+                or physical_degraded
+                or unmapped
+            )
+            else 'good' if physical_total
             else 'neutral',
 
-            link='/aps?status=offline'
+            link='/aps'
         ),
 
         kpi(
@@ -1728,6 +1795,79 @@ def association_map(rows, now, freshness_s=3):
         if bssid is not None
     }
 
+
+
+def observed_memberships(rows, known_bssids, now):
+    """Return conservative association evidence.
+
+    Missing reports never establish disconnection.
+    Conflicting simultaneous associations are unknown.
+    """
+
+    known = set(known_bssids)
+    reports = {}
+    candidates = {}
+    unexpected = False
+
+    for row in rows:
+
+        try:
+            timestamp = epoch(row.get('time'))
+            bssid = row['bssid']
+            macs = json.loads(row['associated_macs_json'])
+
+            if (
+                timestamp is None
+                or not 0 <= now - timestamp <= 3000
+                or type(row.get('oper_up')) is not bool
+                or not isinstance(macs, list)
+                or not all(
+                    isinstance(mac, str)
+                    and re.fullmatch(
+                        r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}',
+                        mac
+                    )
+                    for mac in macs
+                )
+                or len(macs) != row.get('n_clients')
+                or len(set(macs)) != len(macs)
+                or (not row['oper_up'] and macs)
+            ):
+                continue
+
+        except (KeyError, ValueError, TypeError):
+            continue
+
+        if bssid not in known:
+            unexpected = True
+            continue
+
+        reports[bssid] = timestamp
+
+        for mac in macs:
+            candidates.setdefault(mac, set()).add(bssid)
+
+    memberships = {
+        mac: next(iter(bssids))
+        for mac, bssids in candidates.items()
+        if len(bssids) == 1
+    }
+
+    ambiguous = {
+        mac for mac, bssids in candidates.items()
+        if len(bssids) > 1
+    }
+
+    complete = bool(
+        known
+        and known <= reports.keys()
+        and not unexpected
+        and max(reports.values()) - min(reports.values()) <= 1000
+    )
+
+    return memberships, ambiguous, set(reports), complete, reports
+
+
 @aps_router.get('/aps')
 async def list_aps(request: Request, user=Depends(require_user)):
 
@@ -2066,6 +2206,138 @@ async def list_aps(request: Request, user=Depends(require_user)):
 
         rows.append(row)
 
+
+    # Group BSSID telemetry by physical AP.
+    inventory = await db.fetch("""
+        SELECT
+            p.base_mac::text AS base_mac,
+            a.bssid::text AS bssid,
+            f.name AS floor_name
+        FROM physical_ap p
+        LEFT JOIN ap a
+            ON a.base_mac = p.base_mac
+            AND a.site_id = p.site_id
+            AND a.retired_at IS NULL
+        LEFT JOIN floor f
+            ON f.floor_id = p.floor_id
+            AND f.site_id = p.site_id
+        WHERE p.site_id = $1
+        ORDER BY p.base_mac, a.bssid
+    """, site)
+
+    by_bssid = {
+        r['bssid']: r
+        for r in rows
+    }
+
+    groups = {}
+    mapped = set()
+
+    for item in inventory:
+        group = groups.setdefault(
+            item['base_mac'],
+            {
+                'floor': item['floor_name'],
+                'members': []
+            }
+        )
+
+        member = by_bssid.get(item['bssid'])
+
+        if member is not None:
+            group['members'].append(member)
+            mapped.add(item['bssid'])
+
+    physical_rows = []
+
+    for base_mac, group in groups.items():
+
+        members = group['members']
+
+        states = [
+            m['status']['label']
+            for m in members
+        ]
+
+        if states and all(x == 'Healthy' for x in states):
+            health = {'label': 'Healthy', 'tone': 'good'}
+
+        elif any(x in ('Healthy', 'Degraded') for x in states):
+            health = {'label': 'Degraded', 'tone': 'warn'}
+
+        elif states and all(x == 'Offline' for x in states):
+            health = {'label': 'Offline', 'tone': 'crit'}
+
+        else:
+            health = {'label': 'Unknown', 'tone': 'neutral'}
+
+        def total(key):
+            values = [m.get(key) for m in members]
+
+            if not values or any(v is None for v in values):
+                return None
+
+            return sum(values)
+
+        def maximum(key):
+            values = [
+                m[key] for m in members
+                if m.get(key) is not None
+            ]
+
+            return max(values) if values else None
+
+        def combined(key):
+            values = sorted({
+                str(m[key]) for m in members
+                if m.get(key) is not None
+            })
+
+            return ', '.join(values) or None
+
+        agents = [
+            m.get('agentState')
+            for m in members
+        ]
+
+        if agents and all(x == 'connected' for x in agents):
+            agent_state = 'connected'
+
+        elif any(x == 'connected' for x in agents):
+            agent_state = 'partial'
+
+        else:
+            agent_state = 'unknown'
+
+        radios = [
+            {
+                **radio,
+                'bssid': m['bssid'],
+                'status': m['status']
+            }
+            for m in members
+            for radio in m['radios']
+        ]
+
+        physical_rows.append({
+            'apId': base_mac,
+            'baseMac': base_mac,
+            'name': base_mac,
+            'status': health,
+            'floor': group['floor'],
+            'model': combined('model'),
+            'ip': combined('ip'),
+            'radios': radios,
+            'radioCount': len(radios),
+            'clients': total('clients'),
+            'flows': total('flows'),
+            'agentState': agent_state,
+            'telemetryLagMs': maximum('telemetryLagMs'),
+            'lastSeen': maximum('lastSeen')
+        })
+
+    unmapped_count = len(set(by_bssid) - mapped)
+
     # Retrieve open alert counts.
     counts = {
         'critical': 0,
@@ -2100,6 +2372,8 @@ async def list_aps(request: Request, user=Depends(require_user)):
             'meta': meta,
             'data': {
                 'rows': rows,
+                'physicalRows': physical_rows,
+                'unmappedBssidCount': unmapped_count,
                 'floors': sorted({
                     a['floor_name']
                     for a in aps
@@ -2995,7 +3269,9 @@ async def list_clients(
         ) from exc
 
     # Current station association is determined by ap_radio.
-    memberships = association_map(associations, now)
+    memberships, ambiguous, fresh_bssids, complete, _ = (
+        observed_memberships(associations, aps, now)
+    )
 
     # Newly discovered BSSIDs need not wait for inventory sync.
     aps.update(memberships.values())
@@ -3023,16 +3299,33 @@ async def list_clients(
             mac_randomised
         FROM client
         WHERE site_id=$1
-            AND mac::text=ANY($2::text[])
-    ''', site, list(memberships))
+    ''', site)
 
     clients = {
         r['mac']: dict(r)
         for r in inventory
     }
 
-    rows = [
-        client_row(
+
+    states = {
+        r['mac']: r
+        for r in await db.fetch("""
+            SELECT *,
+                mac::text AS mac,
+                bssid::text AS current_bssid
+            FROM client_association_state
+            WHERE site_id=$1
+        """, site)
+    }
+
+    rows = []
+
+    for mac in sorted(set(clients) | set(memberships)):
+
+        bssid = memberships.get(mac)
+        saved = states.get(mac)
+
+        row = client_row(
             clients.get(mac, {}),
             mac,
             bssid,
@@ -3041,35 +3334,39 @@ async def list_clients(
             rules,
             permissions
         )
-        for mac, bssid in sorted(memberships.items())
-    ]
 
-    # Determine how many BSSIDs have valid association reports.
-    fresh_bssids = set()
+        state = 'Unknown'
+        observed_since = None
 
-    for r in associations:
+        if bssid is not None:
 
-        seen = epoch(r.get('time'))
-
-        if seen is None or not 0 <= now-seen <= FRESH_MS:
-            continue
-
-        try:
-
-            macs = json.loads(r['associated_macs_json'])
+            state = 'Connected'
 
             if (
-                type(r.get('oper_up')) is bool
-                and isinstance(macs, list)
-                and len(macs) == r.get('n_clients')
-                and all(isinstance(m, str) for m in macs)
-                and len(set(macs)) == len(macs)
-                and (r['oper_up'] or not macs)
+                saved
+                and saved['status'] == 'Connected'
+                and saved['current_bssid'] == bssid
+                and now - epoch(saved['checked_at']) <= 3000
             ):
-                fresh_bssids.add(r['bssid'])
+                observed_since = epoch(
+                    saved['observed_since']
+                )
 
-        except (KeyError, TypeError, ValueError):
-            continue
+        elif complete and mac not in ambiguous:
+
+            state = 'Disconnected'
+
+        row.update({
+            'connectionStatus': state,
+            'connectedSince': None,
+            'observedSince': observed_since,
+            'lastConfirmedAt': (
+                epoch(saved['last_confirmed_at'])
+                if saved else None
+            )
+        })
+
+        rows.append(row)
 
     return envelope(meta, {
         'rows': rows,
@@ -3084,7 +3381,7 @@ async def list_clients(
         'associationCoverage': {
             'knownBssids': len(aps),
             'reportingBssids': len(aps & fresh_bssids),
-            'complete': bool(aps) and aps <= fresh_bssids
+            'complete': complete
         }
     })
 
@@ -3139,7 +3436,11 @@ def association_history(events, aps, start, end):
 
         active = (
             e['event_ap']
-            if e['type'] in ('association', 'roam')
+            if e['type'] in (
+                'association',
+                'association_observed',
+                'roam'
+            )
             else None
         )
 
@@ -3294,7 +3595,9 @@ async def client_detail(
         k: row[k]
         for k in (
             'staId', 'name', 'type', 'mac',
-            'randomised', 'ap', 'apId'
+            'randomised', 'ap', 'apId',
+            'connectionStatus', 'observedSince',
+            'lastConfirmedAt'
         )
     }
 
@@ -3323,6 +3626,8 @@ async def client_detail(
                 AND type IN (
                     'association',
                     'disassociation',
+                    'association_observed',
+                    'association_unknown',
                     'roam'
                 )
                 AND ts < to_timestamp(
@@ -8227,3 +8532,61 @@ async def physical_ap_detail(
         headers={'Cache-Control': 'no-store'}
     )
 
+
+
+@client_detail_router.get('/clients/{mac}/identity-history')
+async def client_identity_records(
+    mac: str,
+    request: Request,
+    user=Depends(require_user)
+):
+
+    mac = mac.lower()
+
+    if not re.fullmatch(
+        r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', mac
+    ):
+        raise AuthError(
+            400, 'INVALID_REQUEST', 'Invalid station MAC.'
+        )
+
+    site, meta = await scope(request, user)
+
+    if 'mac.full' not in meta['permissions']:
+        raise AuthError(
+            403, 'FORBIDDEN', 'Full MAC visibility required.'
+        )
+
+    window = meta['window']
+    db = request.app.state.pg_pool
+
+    records = await db.fetch("""
+        SELECT valid_from, valid_to,
+               host(ip) AS ip,
+               device_type,
+               mac_randomised
+        FROM client_identity_history
+        WHERE site_id=$1
+          AND mac=$2::text::macaddr
+          AND valid_from < to_timestamp($4::float8/1000)
+          AND (
+              valid_to IS NULL
+              OR valid_to > to_timestamp($3::float8/1000)
+          )
+        ORDER BY valid_from
+        LIMIT 1001
+    """, site, mac, window['from'], window['to'])
+
+    return envelope(meta, {
+        'rows': [
+            {
+                'validFrom': epoch(r['valid_from']),
+                'validTo': epoch(r['valid_to']),
+                'ip': r['ip'],
+                'deviceType': r['device_type'],
+                'macRandomised': r['mac_randomised']
+            }
+            for r in records[:1000]
+        ],
+        'truncated': len(records) > 1000
+    })

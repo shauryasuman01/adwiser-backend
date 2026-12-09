@@ -43,6 +43,24 @@ def create_client():
     )
 
 
+class InfluxQueryError(RuntimeError):
+
+    def __init__(self, status, body):
+        self.status = status
+
+        message = body.lower()
+
+        self.file_limit = (
+            "parquet files" in message
+            and "file limit" in message
+        )
+
+        super().__init__(
+            f"InfluxDB query failed: HTTP {status}: "
+            f"{body[:1500]}"
+        )
+
+
 async def query_influx(client, sql):
 
     response = await client.get(
@@ -55,11 +73,79 @@ async def query_influx(client, sql):
     )
 
     if not response.is_success:
-        raise RuntimeError(
-            f"InfluxDB query failed: HTTP {response.status_code}"
+        raise InfluxQueryError(
+            response.status_code,
+            response.text
         )
 
     return response.json()
+
+
+def influx_time(value):
+
+    if value.tzinfo is None:
+        raise ValueError("Timezone-aware timestamp required")
+
+    return (
+        "TIMESTAMP '"
+        + value.astimezone(timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        + "'"
+    )
+
+
+def influx_time_filter(start, end):
+
+    return (
+        f"time >= {influx_time(start)} "
+        f"AND time < {influx_time(end)}"
+    )
+
+
+async def query_influx_window(
+    client,
+    start,
+    end,
+    build_sql,
+    max_rows=None
+):
+    """Return a successful bounded prefix and its end timestamp.
+
+    The caller must continue from the returned end timestamp
+    to process the remaining interval.
+    """
+
+    from datetime import timedelta
+
+    if start >= end:
+        raise ValueError("Invalid query time range")
+
+    for attempt in range(21):
+
+        try:
+
+            rows = await query_influx(
+                client,
+                build_sql(start, end)
+            )
+
+            if max_rows is None or len(rows) <= max_rows:
+                return rows, end
+
+        except InfluxQueryError as exc:
+
+            if not exc.file_limit:
+                raise
+
+        if end - start <= timedelta(milliseconds=1):
+            break
+
+        end = start + (end - start) / 2
+
+    raise RuntimeError(
+        "Query cannot be safely reduced further"
+    )
 
 
 async def check_influx(client):
@@ -93,41 +179,72 @@ INVENTORY_TABLES = {
 
 async def get_latest_records(client, table, keys):
 
+    from datetime import timedelta
+
     partition = ", ".join(keys)
 
-    sql = f"""
-        SELECT *
-        FROM (
-            SELECT *,
-                ROW_NUMBER() OVER (
-                    PARTITION BY {partition}
-                    ORDER BY time DESC
-                ) AS row_num
-            FROM {table}
-        ) AS ranked
-        WHERE row_num = 1
-    """
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(minutes=5)
 
-    records = await query_influx(client, sql)
+    latest = {}
 
-    for record in records:
-        record.pop("row_num", None)
+    def build_sql(lower, upper):
 
-    return records
+        where = influx_time_filter(lower, upper)
+
+        return f"""
+            SELECT *
+            FROM (
+                SELECT *,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY {partition}
+                        ORDER BY time DESC
+                    ) AS row_num
+                FROM {table}
+                WHERE {where}
+            ) AS ranked
+            WHERE row_num = 1
+        """
+
+    while start < end:
+
+        rows, covered_end = await query_influx_window(
+            client,
+            start,
+            end,
+            build_sql
+        )
+
+        for record in rows:
+
+            record.pop("row_num", None)
+
+            key = tuple(record[k] for k in keys)
+            previous = latest.get(key)
+
+            if (
+                previous is None
+                or parse_timestamp(record["time"])
+                >= parse_timestamp(previous["time"])
+            ):
+                latest[key] = record
+
+        start = covered_end
+
+    return list(latest.values())
 
 
 async def get_inventory(client):
 
-    tasks = [
-        get_latest_records(client, table, keys)
-        for table, keys in INVENTORY_TABLES.values()
-    ]
+    result = {}
 
-    results = await asyncio.gather(*tasks)
+    for name, (table, keys) in INVENTORY_TABLES.items():
 
-    return dict(
-        zip(INVENTORY_TABLES.keys(), results)
-    )
+        result[name] = await get_latest_records(
+            client, table, keys
+        )
+
+    return result
 
 
 # === repositories/registration.py ===
