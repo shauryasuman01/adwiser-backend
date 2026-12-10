@@ -9,6 +9,8 @@ import logging
 import os
 import uuid
 
+import httpx
+
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -38,7 +40,7 @@ from app.api import signal_router
 
 from app.db import create_pool, check_postgres
 
-from app.db import create_client, check_influx
+from app.db import create_client, check_influx, InfluxQueryError
 
 # Background workers.
 
@@ -83,7 +85,7 @@ async def lifespan(app: FastAPI):
             await check_postgres(pool)
 
             try:
-                await check_influx(client)
+                await asyncio.wait_for(check_influx(client), timeout=5)
             except Exception:
                 logger.warning("InfluxDB unavailable")
 
@@ -109,20 +111,44 @@ async def lifespan(app: FastAPI):
                     asyncio.create_task(
                         run_association_sync(
                             pool, client, stop_event
-                        )
+                        ),
+                        name="association-sync"
                     ),
                     asyncio.create_task(
                         run_inventory_sync(
                             pool, client, stop_event,
                             interval_s=60
-                        )
+                        ),
+                        name="inventory-sync"
                     ),
                     asyncio.create_task(
                         run_alert_evaluator(
                             pool, client, stop_event
-                        )
+                        ),
+                        name="alert-evaluator"
                     ),
                 ]
+
+            def worker_finished(task):
+                if task.cancelled() or stop_event.is_set():
+                    return
+
+                exc = task.exception()
+
+                if exc is None:
+                    logger.error(
+                        "Background worker exited unexpectedly: %s",
+                        task.get_name()
+                    )
+                else:
+                    logger.error(
+                        "Background worker failed: %s",
+                        task.get_name(),
+                        exc_info=(type(exc), exc, exc.__traceback__)
+                    )
+
+            for task in workers:
+                task.add_done_callback(worker_finished)
 
             logger.info("ADWISER backend ready")
 
@@ -132,9 +158,17 @@ async def lifespan(app: FastAPI):
             finally:
                 stop_event.set()
 
+                # Stop new live computations before waiting for workers.
+                # Both the database pool and HTTP client remain open until
+                # all background tasks have been joined.
                 try:
+                    try:
+                        await app.state.live_manager.close()
+                    finally:
+                        await app.state.live_cache.close()
+                finally:
                     if workers:
-                        done, pending = await asyncio.wait(
+                        _, pending = await asyncio.wait(
                             workers, timeout=15
                         )
 
@@ -145,11 +179,6 @@ async def lifespan(app: FastAPI):
                             *workers,
                             return_exceptions=True
                         )
-                finally:
-                    try:
-                        await app.state.live_manager.close()
-                    finally:
-                        await app.state.live_cache.close()
 
     finally:
         await pool.close()
@@ -281,6 +310,28 @@ async def validation_error(
     )
 
 
+@app.exception_handler(InfluxQueryError)
+@app.exception_handler(httpx.RequestError)
+async def telemetry_error(request: Request, exc: Exception):
+    # Do not expose SQL, telemetry identities or internal URLs to callers.
+    logger.warning(
+        "Telemetry query failed: %s", type(exc).__name__
+    )
+
+    return JSONResponse(
+        status_code=503,
+        headers={"Cache-Control": "no-store"},
+        content={
+            "error": {
+                "code": "INFLUX_UNAVAILABLE",
+                "message": "Telemetry source is unavailable.",
+                "requestId": str(uuid.uuid4()),
+                "retryable": True
+            }
+        }
+    )
+
+
 @app.exception_handler(Exception)
 async def internal_error(
     request: Request,
@@ -371,8 +422,11 @@ async def health(request: Request):
             timeout=5
         ),
 
-        check_influx(
-            request.app.state.influx_client
+        asyncio.wait_for(
+            check_influx(
+                request.app.state.influx_client
+            ),
+            timeout=5
         ),
 
         return_exceptions=True

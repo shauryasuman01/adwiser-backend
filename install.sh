@@ -478,9 +478,9 @@ DB_HOST = "127.0.0.1"
 DB_PORT = 5433
 
 
-# Reviewed migration checksums for safe adoption
-# of the original manually installed backend.
-REVIEWED = {
+# Immutable checksums of the legacy migration chain.
+# Retained solely to verify existing installations during baseline adoption.
+LEGACY_MIGRATIONS = {
     "014_remove_schedule_storage.sql": "6807677f1977085e278ba78d72267aa35e59857ddac71d30f0086669e3246d51",
     "013_architecture_upgrade.sql": "ba845f11e8a4a6b4379f5e30d796b0c4c2ba1c901d9ef1cf3fd1f440c4910fb8",
     "012_client_lifecycle.sql": "25c2bd313745d17774b91a781bb49b714a4933965c1bd98effd6abd0adadd9d5",
@@ -510,10 +510,8 @@ ingestion_dir = Path(sys.argv[1])
 
 args = sys.argv[2:]
 
-if any(arg != "--adopt-existing" for arg in args):
-    sys.exit("Usage: bash install.sh [--adopt-existing]")
-
-adopt_existing = "--adopt-existing" in args
+if args:
+    sys.exit("Usage: bash install.sh")
 
 
 def docker(*args, env=None):
@@ -761,115 +759,174 @@ async def connect_postgres(database=DB_NAME):
             await asyncio.sleep(1)
 
 
-async def migrate(conn):
+# Baseline files are applied in this order, in a single transaction.
+BASELINE_FILES = ("schema.sql", "seed.sql")
+EXPECTED_TABLES = {
+    "site", "floor", "physical_ap", "ap", "client", "sla_class", "flow",
+    "app_user", "role_permission", "user_session", "alert_rule", "alert",
+    "event", "alert_note", "event_note", "login_failure",
+    "client_association_state", "client_identity_history",
+}
+LEDGER = "adwiser_install_migration"
 
-    # Prevent concurrent installers from applying migrations
-    await conn.execute(
-        "SELECT pg_advisory_lock(729318640)"
-    )
 
-    try:
+def load_baseline():
+    directory = Path("database")
+    files = {p.name: p for p in directory.glob("*.sql")}
+    if not set(BASELINE_FILES) <= files.keys():
+        raise RuntimeError("Missing schema.sql or seed.sql.")
 
-        existing_schema = await conn.fetchval("""
-            SELECT
-                to_regclass('public.app_user') IS NOT NULL
-                OR
-                to_regclass('public.site') IS NOT NULL
-        """)
+    # During transition, reviewed legacy files may still be present.
+    # They are never executed by this installer.
+    for name in files.keys() - set(BASELINE_FILES):
+        digest = hashlib.sha256(files[name].read_bytes()).hexdigest()
+        if LEGACY_MIGRATIONS.get(name) != digest:
+            raise RuntimeError(f"Unexpected or changed SQL file: {name}")
 
-        ledger_exists = await conn.fetchval("""
-            SELECT to_regclass(
-                'public.adwiser_install_migration'
-            ) IS NOT NULL
-        """)
+    baseline = {}
+    for name in BASELINE_FILES:
+        raw = files[name].read_bytes()
+        match = re.fullmatch(
+            r"\s*BEGIN\s*;([\s\S]*)COMMIT\s*;\s*",
+            raw.decode("utf-8"),
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            raise RuntimeError(f"Unsupported SQL layout: {name}")
+        baseline[name] = (hashlib.sha256(raw).hexdigest(), match.group(1))
+    return baseline
 
-        files = sorted(
-            Path("database").glob("*.sql")
+
+async def public_tables(conn):
+    rows = await conn.fetch("""
+        SELECT c.relname
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname='public'
+          AND c.relkind IN ('r','p','f','v','m')
+    """)
+    return {row["relname"] for row in rows}
+
+
+async def verify_baseline_objects(conn):
+    actual = await public_tables(conn)
+    expected = EXPECTED_TABLES | {LEDGER}
+    if actual != expected:
+        raise RuntimeError(
+            "Unexpected database structure. "
+            f"Missing: {sorted(expected-actual)}; "
+            f"Unexpected: {sorted(actual-expected)}. "
+            "Database requires manual review."
         )
 
-        if not set(REVIEWED).issubset(
-            {file.name for file in files}
-        ):
-            raise RuntimeError(
-                "Expected SQL migrations are missing."
-            )
+    trigger_ok = await conn.fetchval("""
+        SELECT EXISTS (
+            SELECT 1
+            FROM pg_trigger t
+            JOIN pg_proc p ON p.oid=t.tgfoid
+            JOIN pg_namespace n ON n.oid=p.pronamespace
+            WHERE t.tgrelid='public.client'::regclass
+              AND t.tgname='client_identity_history_trigger'
+              AND NOT t.tgisinternal
+              AND t.tgenabled IN ('O','A')
+              AND p.proname='record_client_identity_history'
+              AND n.nspname='public'
+        )
+    """)
+    if not trigger_ok:
+        raise RuntimeError("Client identity history trigger is missing or disabled.")
 
-        for file in files:
-            checksum = hashlib.sha256(file.read_bytes()).hexdigest()
-            if REVIEWED.get(file.name) != checksum:
-                raise RuntimeError(f"Unreviewed migration: {file.name}")
 
-        if existing_schema and not ledger_exists:
-            raise RuntimeError(
-                "Existing untracked database requires schema verification."
-            )
+async def migrate(conn):
+    baseline = load_baseline()
+    expected_hashes = {
+        name: digest for name, (digest, _) in baseline.items()
+    }
 
-        await conn.execute("""
-            CREATE TABLE IF NOT EXISTS
-                adwiser_install_migration (
-                    filename TEXT PRIMARY KEY,
-                    sha256 TEXT NOT NULL,
-                    applied_at TIMESTAMPTZ DEFAULT now()
-                )
-        """)
+    await conn.execute("SELECT pg_advisory_lock(729318640)")
+    try:
+        async with conn.transaction():
+            tables = await public_tables(conn)
 
-        for file in files:
-
-            # Demo floor requires synchronized inventory
-
-            raw = file.read_bytes()
-
-            checksum = hashlib.sha256(
-                raw
-            ).hexdigest()
-
-            previous = await conn.fetchval("""
-                SELECT sha256
-                FROM adwiser_install_migration
-                WHERE filename = $1
-            """, file.name)
-
-            if previous:
-
-                if previous != checksum:
-                    raise RuntimeError(
-                        f"Applied migration changed: {file.name}"
+            if not tables:
+                # Do not initialize over a partially populated schema
+                # containing non-table objects left by another deployment.
+                has_other_objects = await conn.fetchval("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_class c
+                        JOIN pg_namespace n ON n.oid=c.relnamespace
+                        WHERE n.nspname='public'
+                    ) OR EXISTS (
+                        SELECT 1 FROM pg_proc p
+                        JOIN pg_namespace n ON n.oid=p.pronamespace
+                        WHERE n.nspname='public'
+                    ) OR EXISTS (
+                        SELECT 1 FROM pg_type t
+                        JOIN pg_namespace n ON n.oid=t.typnamespace
+                        WHERE n.nspname='public'
                     )
-
-                print("Already applied:", file.name)
-                continue
-
-            # Remove outer BEGIN/COMMIT so the migration
-            # and its tracking record commit together.
-            match = re.fullmatch(
-                r"\s*BEGIN\s*;([\s\S]*)COMMIT\s*;\s*",
-                raw.decode(),
-                flags=re.IGNORECASE,
-            )
-
-            if not match:
-                raise RuntimeError(
-                    f"Unsupported SQL layout: {file.name}"
-                )
-
-            async with conn.transaction():
-
-                await conn.execute(
-                    match.group(1)
-                )
+                """)
+                if has_other_objects:
+                    raise RuntimeError("Database is not an empty public schema.")
 
                 await conn.execute("""
-                    INSERT INTO adwiser_install_migration
-                        (filename, sha256)
-                    VALUES ($1, $2)
-                """, file.name, checksum)
+                    CREATE TABLE adwiser_install_migration (
+                        filename TEXT PRIMARY KEY,
+                        sha256 TEXT NOT NULL,
+                        applied_at TIMESTAMPTZ DEFAULT now()
+                    )
+                """)
+                for name in BASELINE_FILES:
+                    digest, sql = baseline[name]
+                    await conn.execute(sql)
+                    await conn.execute("""
+                        INSERT INTO adwiser_install_migration
+                            (filename, sha256) VALUES ($1,$2)
+                    """, name, digest)
 
-            print("Applied:", file.name)
+                await verify_baseline_objects(conn)
+                print("Initialized PostgreSQL from schema.sql and seed.sql.")
+                return
+
+            if LEDGER not in tables:
+                raise RuntimeError(
+                    "Existing database has no migration ledger. "
+                    "Automatic initialization refused."
+                )
+
+            records = await conn.fetch("""
+                SELECT filename, sha256 FROM adwiser_install_migration
+            """)
+            applied = {row["filename"]: row["sha256"] for row in records}
+
+            # A database is accepted only with one of three exact histories:
+            # 1. complete legacy chain, 2. baseline, 3. both after adoption.
+            both = {**LEGACY_MIGRATIONS, **expected_hashes}
+
+            if applied == LEGACY_MIGRATIONS:
+                await verify_baseline_objects(conn)
+                # Record the baseline without replaying DDL or seed data.
+                # All existing accounts, roles, rules and locations remain.
+                for name in BASELINE_FILES:
+                    await conn.execute("""
+                        INSERT INTO adwiser_install_migration
+                            (filename, sha256) VALUES ($1,$2)
+                    """, name, expected_hashes[name])
+                print("Verified complete legacy history; recorded baseline.")
+
+            elif applied == expected_hashes or applied == both:
+                await verify_baseline_objects(conn)
+                print("Database baseline already recorded; no SQL replayed.")
+
+            else:
+                raise RuntimeError(
+                    "Migration history is incomplete, unexpected or changed. "
+                    "Use the original installer for pending legacy migrations "
+                    "or review the database before continuing."
+                )
 
     finally:
-        await conn.execute(
-            "SELECT pg_advisory_unlock(729318640)"
-        )
+        await conn.execute("SELECT pg_advisory_unlock(729318640)")
 
 
 async def setup():
@@ -919,8 +976,8 @@ async def setup():
     try:
         print("PostgreSQL connection successful.")
 
-        # 7. Apply migrations
-        print("[7/8] Applying database migrations...")
+        # 7. Initialize or verify the consolidated database baseline
+        print("[7/8] Verifying database baseline...")
 
         await migrate(conn)
 

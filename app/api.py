@@ -65,7 +65,8 @@ import logging
 import math
 import time
 
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from collections import OrderedDict
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Request
@@ -174,7 +175,6 @@ def scope_window(params, permissions, now):
             if (
                 not 0 <= start < end
                 or end > now
-                or end-start > 400*86400000
             ):
                 raise ValueError
 
@@ -191,6 +191,12 @@ def scope_window(params, permissions, now):
         raise AuthError(
             400, 'INVALID_REQUEST',
             'Invalid time range.'
+        )
+
+    if start < now - 7*86400000:
+        raise AuthError(
+            400, 'INVALID_REQUEST',
+            'Historical data is available for up to 7 days.'
         )
 
     span = end-start
@@ -220,6 +226,320 @@ def scope_window(params, permissions, now):
         'to': end,
         'bucketS': step,
         'tier': 'raw'
+    }
+
+
+
+# Historical Overview aggregation: bound the expensive per-sample
+# GROUP BY time. Cache only completed, older chunks for a short time.
+# The lock also coalesces identical concurrent chunk reads without
+# launching detached tasks or holding the lock across an entire range.
+_OVERVIEW_CHUNK_MS = 300000
+_OVERVIEW_CACHE_TTL_S = 30
+_OVERVIEW_CACHE_MAX = 256
+_OVERVIEW_QUERY_LOCK = asyncio.Lock()
+_OVERVIEW_CACHE = OrderedDict()
+
+
+async def _overview_chunk(client, sql, site, start, end, base):
+    from app.db import InfluxQueryError
+
+    async def read(lower, upper, depth=0):
+        try:
+            return await query_influx(
+                client, sql.replace(base, predicate(site, lower, upper), 1)
+            )
+        except InfluxQueryError as exc:
+            # A memory/file-budget failure may succeed over a smaller
+            # interval. Do not retry authentication or syntax failures.
+            if (
+                not (exc.file_limit or (
+                    exc.status == 429
+                    and 'resources exhausted' in str(exc).lower()
+                ))
+                or depth >= 5
+                or upper - lower <= 10000
+            ):
+                raise
+
+            middle = lower + (upper-lower)//2
+            return (
+                await read(lower, middle, depth+1)
+                + await read(middle, upper, depth+1)
+            )
+
+    complete = (
+        start % _OVERVIEW_CHUNK_MS == 0
+        and end-start == _OVERVIEW_CHUNK_MS
+        and end <= now_ms()-30000
+    )
+    chunk_sql = sql.replace(base, predicate(site, start, end), 1)
+    key = (client, chunk_sql)
+
+    async with _OVERVIEW_QUERY_LOCK:
+        clock = time.monotonic()
+        while _OVERVIEW_CACHE:
+            first_key = next(iter(_OVERVIEW_CACHE))
+            if _OVERVIEW_CACHE[first_key][0] > clock:
+                break
+            _OVERVIEW_CACHE.popitem(last=False)
+
+        cached = _OVERVIEW_CACHE.get(key) if complete else None
+        if cached is not None and cached[0] > clock:
+            return cached[1]
+
+        rows = await read(start, end)
+
+        if complete:
+            _OVERVIEW_CACHE[key] = (
+                time.monotonic()+_OVERVIEW_CACHE_TTL_S, rows
+            )
+            _OVERVIEW_CACHE.move_to_end(key)
+            while len(_OVERVIEW_CACHE) > _OVERVIEW_CACHE_MAX:
+                _OVERVIEW_CACHE.popitem(last=False)
+
+        return rows
+
+
+def _merge_overview_rows(merged, rows):
+    """Merge disjoint per-timestamp aggregate states into chart buckets."""
+    for row in rows:
+        bucket = epoch(row['bucket'])
+        if bucket is None:
+            raise RuntimeError('Missing Overview chart bucket')
+
+        state = merged.setdefault(bucket, {
+            'bucket': row['bucket'],
+            'worst': None, 'worst_id': None,
+            'violating': None, 'violations': 0, 'observations': 0,
+            '_sums': {'median': 0.0, 'dl': 0.0, 'ul': 0.0},
+            '_counts': {'median': 0, 'dl': 0, 'ul': 0}
+        })
+        worst = row.get('worst')
+        if worst is not None and (
+            state['worst'] is None or worst > state['worst']
+        ):
+            state['worst'] = worst
+            state['worst_id'] = row.get('worst_id')
+        elif state['worst'] is None and state['worst_id'] is None:
+            state['worst_id'] = row.get('worst_id')
+
+        violating = row.get('violating')
+        if violating is not None:
+            state['violating'] = (
+                violating if state['violating'] is None
+                else max(state['violating'], violating)
+            )
+
+        for name in ('violations', 'observations'):
+            state[name] += row.get(name) or 0
+
+        for name in ('median', 'dl', 'ul'):
+            n = int(row['_n_'+name])
+            value = row.get(name)
+            if n and value is not None:
+                state['_sums'][name] += float(value)*n
+                state['_counts'][name] += n
+
+
+async def bounded_overview_history(client, sql, site, start, end):
+    base = predicate(site, start, end)
+    if sql.count(base) != 1:
+        raise ValueError('Overview query requires one canonical time filter')
+
+    merged = {}
+    lower = start
+
+    # Seven days require at most 2017 fixed five-minute chunks.
+    for _ in range(2018):
+        if lower >= end:
+            break
+        upper = min(
+            end, (lower//_OVERVIEW_CHUNK_MS+1)*_OVERVIEW_CHUNK_MS
+        )
+        rows = await _overview_chunk(client, sql, site, lower, upper, base)
+        _merge_overview_rows(merged, rows)
+        lower = upper
+
+    if lower != end:
+        raise RuntimeError('Overview history window budget exceeded')
+
+    result = []
+    for bucket in sorted(merged):
+        state = merged[bucket]
+        sums = state.pop('_sums')
+        counts = state.pop('_counts')
+        for name in ('median', 'dl', 'ul'):
+            state[name] = sums[name]/counts[name] if counts[name] else None
+        result.append(state)
+    return result
+
+
+async def bounded_monitor_query(
+    client, sql, site, start, end, keys, modes,
+    span=timedelta(hours=1)
+):
+    """Merge explicitly declared aggregate states across disjoint windows.
+
+    SQL must contain exactly one canonical predicate(site, start, end).
+    Each 'avg' output must also select count(expression) AS _n_<alias>.
+    All outputs must be grouping keys or explicitly declared metrics.
+    This intentionally does not rewrite arbitrary SQL or merge percentiles.
+    """
+    from app.db import query_influx_windows, influx_time_filter
+
+    base = predicate(site, start, end)
+
+    if sql.count(base) != 1:
+        raise ValueError('Monitoring query requires one canonical time filter')
+
+    if end <= start:
+        return []
+
+    def build_sql(lower, upper):
+        where = (
+            f"site_id = {literal(site)} "
+            f"AND {influx_time_filter(lower, upper)}"
+        )
+        return sql.replace(base, where, 1).strip() + ' LIMIT 20001'
+
+    merged = {}
+
+    async for rows, _, _ in query_influx_windows(
+        client,
+        datetime.fromtimestamp(start / 1000, timezone.utc),
+        datetime.fromtimestamp(end / 1000, timezone.utc),
+        build_sql,
+        span=span,
+        max_rows=20000
+    ):
+        for row in rows:
+            identity = tuple(
+                epoch(row[k]) if k == 'bucket' else row[k]
+                for k in keys
+            )
+
+            if identity not in merged:
+                if len(merged) >= 120000:
+                    raise RuntimeError('Monitoring result group budget exceeded')
+                merged[identity] = {
+                    'row': {k: row[k] for k in keys},
+                    'values': {}
+                }
+
+            state = merged[identity]['values']
+
+            for alias, mode in modes.items():
+                value = row.get(alias)
+                previous = state.get(alias)
+
+                if mode == 'last':
+                    # Groups in later disjoint intervals are newer.
+                    state[alias] = value
+                elif mode == 'avg':
+                    n = int(row['_n_' + alias])
+                    if n and value is not None:
+                        old_sum, old_n = previous or (0.0, 0)
+                        state[alias] = (old_sum + float(value)*n, old_n+n)
+                elif value is not None:
+                    if previous is None:
+                        state[alias] = value
+                    elif mode == 'sum':
+                        state[alias] = previous + value
+                    elif mode == 'max':
+                        state[alias] = max(previous, value)
+                    elif mode == 'min':
+                        state[alias] = min(previous, value)
+                    else:
+                        raise ValueError('Unsupported monitoring aggregate')
+
+    result = []
+
+    for identity in sorted(
+        merged,
+        key=lambda k: tuple(
+            (0, v) if isinstance(v, (int, float))
+            else (1, str(v)) for v in k
+        )
+    ):
+        item = merged[identity]
+        row = item['row']
+
+        for alias, mode in modes.items():
+            value = item['values'].get(alias)
+            if mode == 'avg' and value is not None:
+                value = value[0] / value[1] if value[1] else None
+            row[alias] = value
+
+        result.append(row)
+
+    return result
+
+
+def histogram_distribution(rows, maximum_latency=None):
+    """Cumulative distribution of packets covered by finite histogram bounds.
+
+    Offered minus lost is admission success, not the number of departures.
+    The largest finite cumulative bucket is the known covered population.
+    Do not extrapolate an unknown tail or interpolate within a bucket.
+    """
+    hist = []
+
+    try:
+        for row in rows:
+            bound = float(row['le_ms'])
+            count = row['n']
+            samples = int(row['samples'])
+
+            if (
+                not math.isfinite(bound)
+                or bound < 0
+                or count is None
+                or int(count) != count
+                or count < 0
+                or samples <= 0
+            ):
+                raise ValueError('Invalid histogram row')
+
+            hist.append((bound, int(count), samples))
+
+        hist.sort()
+
+        if (
+            len({h[0] for h in hist}) != len(hist)
+            or len({h[2] for h in hist}) > 1
+            or any(a[1] > b[1] for a, b in zip(hist, hist[1:]))
+        ):
+            raise ValueError('Inconsistent cumulative histogram')
+
+    except (KeyError, ValueError, TypeError, OverflowError):
+        hist = []
+
+    total = hist[-1][1] if hist else 0
+    bounds = [h[0] for h in hist]
+    cum = [100*h[1]/total for h in hist] if total else []
+
+    estimates = {}
+
+    for name, pct in (('p50', 50), ('p95', 95), ('p99', 99)):
+        rank = (total*pct + 99)//100
+        estimates[name] = (
+            next(h[0] for h in hist if h[1] >= rank)
+            if total else None
+        )
+
+    return {
+        'le': bounds,
+        'cum': cum,
+        **estimates,
+        'coveredPackets': total if hist else None,
+        'highestBoundMs': bounds[-1] if bounds else None,
+        'population': 'finite-histogram-covered-packets',
+        'method': 'bucket-upper-bound',
+        'tailBeyondHighestBound': (
+            maximum_latency > bounds[-1]
+            if maximum_latency is not None and bounds else None
+        )
     }
 
 
@@ -768,8 +1088,8 @@ async def overview(
     # --------------------------------------------------
 
     managed_ids = ','.join(
-        literal(r['flow_id'])
-        for r in configs
+        literal(flow_id)
+        for flow_id in sorted(r['flow_id'] for r in configs)
     )
 
     historical_sql = f'''
@@ -836,6 +1156,7 @@ async def overview(
 
             max(worst) AS worst,
             avg(median) AS median,
+            count(median) AS _n_median,
 
             first_value(
                 worst_id
@@ -844,6 +1165,8 @@ async def overview(
 
             avg(dl) AS dl,
             avg(ul) AS ul,
+            count(dl) AS _n_dl,
+            count(ul) AS _n_ul,
 
             max(violations) AS violating,
 
@@ -888,8 +1211,10 @@ async def overview(
         rows, radio, agents, hosts, schedules, current = (
             await asyncio.gather(
 
-                query_influx(client, historical_sql)
-                if configs else empty(),
+                bounded_overview_history(
+                    client, historical_sql, site,
+                    window['from'], window['to']
+                ) if configs else empty(),
 
                 query_influx(
                     client,
@@ -1746,55 +2071,44 @@ def radio_query(where):
     """
     
 def association_map(rows, now, freshness_s=3):
-    """Determine current station associations."""
+    """Return fresh, unambiguous positive associations only."""
+    import re
 
-    seen = {}
+    candidates = {}
 
     for row in rows:
-
-        timestamp = epoch(row.get('time'))
-
-        if (
-            timestamp is None
-            or not 0 <= now - timestamp <= freshness_s * 1000
-            or row.get('oper_up') is not True
-        ):
-            continue
-
         try:
+            timestamp = epoch(row.get('time'))
+            bssid = row['bssid']
             macs = json.loads(row['associated_macs_json'])
 
             if (
-                not isinstance(macs, list)
+                timestamp is None
+                or not 0 <= now - timestamp <= freshness_s*1000
+                or row.get('oper_up') is not True
+                or not isinstance(macs, list)
+                or not all(
+                    isinstance(mac, str)
+                    and re.fullmatch(
+                        r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', mac
+                    )
+                    for mac in macs
+                )
                 or len(macs) != row.get('n_clients')
+                or len(set(macs)) != len(macs)
             ):
                 continue
-
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, ValueError, TypeError, OverflowError):
             continue
 
         for mac in macs:
-
-            previous = seen.get(mac)
-
-            if previous is None or timestamp > previous[0]:
-                seen[mac] = (
-                    timestamp,
-                    row['bssid']
-                )
-
-            elif (
-                timestamp == previous[0]
-                and row['bssid'] != previous[1]
-            ):
-                seen[mac] = (timestamp, None)
+            candidates.setdefault(mac, set()).add(bssid)
 
     return {
-        mac: bssid
-        for mac, (_, bssid) in seen.items()
-        if bssid is not None
+        mac: next(iter(bssids))
+        for mac, bssids in candidates.items()
+        if len(bssids) == 1
     }
-
 
 
 def observed_memberships(rows, known_bssids, now):
@@ -4220,7 +4534,10 @@ async def ledger(
                     WHEN sla_state IN (0,1) THEN 100.0
                     ELSE NULL
                 END
-            ) AS compliance
+            ) AS compliance,
+
+            count(CASE WHEN sla_state IN (0,1,2)
+                       THEN 1 ELSE NULL END) AS _n_compliance
 
         FROM flow_kpi
         WHERE {flow_where}
@@ -4264,7 +4581,12 @@ async def ledger(
 
     aggregate, latest, associations = await asyncio.gather(
 
-        query_influx(influx, aggregate_sql),
+        bounded_monitor_query(
+            influx, aggregate_sql, site, w['from'], w['to'],
+            ('flow_id',),
+            {'offered': 'sum', 'lost': 'sum', 'misses': 'sum',
+             'compliance': 'avg'}
+        ),
 
         query_influx(influx, latest_sql),
 
@@ -4569,7 +4891,10 @@ async def flow_detail(
             ) AS p99,
 
             avg(thpt_mbps) AS thpt,
+            count(thpt_mbps) AS _n_thpt,
             avg(jitter_ms) AS jitter,
+            count(jitter_ms) AS _n_jitter,
+            max(lat_max_ms) AS max_latency,
 
             sum(pkts) AS pkts,
             sum(lost_pkts) AS lost,
@@ -4588,7 +4913,8 @@ async def flow_detail(
     hist_sql = f'''
         SELECT
             le_ms,
-            sum(count) AS n
+            sum(count) AS n,
+            count(*) AS samples
         FROM flow_lat_hist
         WHERE {where}
         GROUP BY le_ms
@@ -4612,7 +4938,8 @@ async def flow_detail(
                 depth_pkts ORDER BY time
             ) AS depth,
 
-            avg(drops_ps) AS drops
+            avg(drops_ps) AS drops,
+            count(drops_ps) AS _n_drops
 
         FROM ctrl_queue
         WHERE {where}
@@ -4629,7 +4956,9 @@ async def flow_detail(
             ) AS bucket,
 
             avg(slots_alloc) AS alloc,
-            avg(slots_used) AS used
+            count(slots_alloc) AS _n_alloc,
+            avg(slots_used) AS used,
+            count(slots_used) AS _n_used
 
         FROM sched_flow
 
@@ -4642,7 +4971,14 @@ async def flow_detail(
     samples, events, hist_rows, queue_rows, slot_rows = (
         await asyncio.gather(
 
-            query_influx(influx, samples_sql),
+            bounded_monitor_query(
+                influx, samples_sql, site, w['from'], w['to'],
+                ('bucket',),
+                {'p50': 'last', 'p95': 'last', 'p99': 'last',
+                 'thpt': 'avg', 'jitter': 'avg', 'max_latency': 'max',
+                 'pkts': 'sum', 'lost': 'sum', 'misses': 'sum',
+                 'state': 'max'}
+            ),
 
             request.app.state.pg_pool.fetch('''
                 SELECT
@@ -4692,13 +5028,20 @@ async def flow_detail(
                 row['apId']
             ),
 
-            query_influx(influx, hist_sql),
+            bounded_monitor_query(
+                influx, hist_sql, site, w['from'], w['to'],
+                ('le_ms',), {'n': 'sum', 'samples': 'sum'}
+            ),
 
-            query_influx(influx, queue_sql)
-            if engineering else no_rows(),
+            bounded_monitor_query(
+                influx, queue_sql, site, w['from'], w['to'],
+                ('bucket',), {'depth': 'last', 'drops': 'avg'}
+            ) if engineering else no_rows(),
 
-            query_influx(influx, slot_sql)
-            if engineering else no_rows()
+            bounded_monitor_query(
+                influx, slot_sql, site, w['from'], w['to'],
+                ('bucket',), {'alloc': 'avg', 'used': 'avg'}
+            ) if engineering else no_rows()
         )
     )
 
@@ -4836,58 +5179,19 @@ async def flow_detail(
             f"{f['proto'] or ''}"
         ).strip()
 
-    # Construct cumulative latency distribution.
-    hist = sorted(
-        (
-            (float(h['le_ms']), number(h['n']))
-            for h in hist_rows
-            if h.get('n') is not None
-        ),
-        key=lambda x: x[0]
+    # Histogram estimates describe only the finite covered population.
+    max_latency = max(
+        (float(s['max_latency']) for s in samples
+         if s.get('max_latency') is not None),
+        default=None
     )
+    cdf = histogram_distribution(hist_rows, max_latency)
 
-    delivered = sum(
-        max(
-            0,
-            (number(s.get('pkts')) or 0)
-            - (number(s.get('lost')) or 0)
-        )
-        for s in samples
-    )
-
-    le = [
-        x for x, _ in hist
-    ]
-
-    cum = (
-        [
-            min(100, 100*n/delivered)
-            for _, n in hist
-        ]
-        if delivered
-        else []
-    )
-
-    p95 = None
-
-    if cum and cum[-1] >= 95:
-
-        for i, c in enumerate(cum):
-
-            if c >= 95:
-
-                lower_le = le[i-1] if i else 0
-                lower_c = cum[i-1] if i else 0
-
-                p95 = (
-                    lower_le
-                    + (le[i]-lower_le)
-                    * (95-lower_c)/(c-lower_c)
-                    if c > lower_c
-                    else le[i]
-                )
-
-                break
+    # Keep the existing latest-reported percentile chart contract.
+    latency['aggregation'] = 'latest-reported-percentile-per-bucket'
+    throughput['aggregation'] = 'observed-sample-mean'
+    jitter['definition'] = 'reported-p95-minus-p50'
+    loss['deadlineMissDefinition'] = 'late-departures-plus-lost-arrivals'
 
     data = {
         'row': row,
@@ -4896,10 +5200,8 @@ async def flow_detail(
         'throughput': throughput,
 
         'cdf': {
-            'le': le,
-            'cum': cum,
-            'bound': row['bound'],
-            'p95': p95
+            **cdf,
+            'bound': row['bound']
         },
 
         'loss': loss,
@@ -6823,7 +7125,7 @@ async def scheduler(
         )
 
     # Retrieve scheduling performance.
-    stats = await query_influx(influx, f'''
+    stats_sql = f'''
         SELECT
 
             date_bin(
@@ -6831,7 +7133,9 @@ async def scheduler(
             ) AS bucket,
 
             avg(alloc_pct) AS alloc,
+            count(alloc_pct) AS _n_alloc,
             avg(used_pct) AS used,
+            count(used_pct) AS _n_used,
             sum(admission_rejects) AS rejects,
 
             max(compute_us_p99) AS compute,
@@ -6847,12 +7151,19 @@ async def scheduler(
 
         GROUP BY bucket
         ORDER BY bucket
-    ''')
+    '''
+
+    stats = await bounded_monitor_query(
+        influx, stats_sql, site, w['from'], w['to'],
+        ('bucket',),
+        {'alloc': 'avg', 'used': 'avg', 'rejects': 'sum',
+         'compute': 'max', 'overruns': 'max', 'ver': 'last'}
+    )
 
     latest = stats[-1] if stats else {}
 
     # Retrieve controller queue metrics.
-    queues = await query_influx(influx, f'''
+    queues_sql = f'''
         SELECT
             flow_id,
 
@@ -6879,14 +7190,24 @@ async def scheduler(
             sum(deadline_drops) AS deadline_drops,
 
             avg(enq_pps) AS enq_pps,
-            avg(deq_pps) AS deq_pps
+            count(enq_pps) AS _n_enq_pps,
+            avg(deq_pps) AS deq_pps,
+            count(deq_pps) AS _n_deq_pps
 
         FROM ctrl_queue
 
         WHERE {where}
 
         GROUP BY flow_id
-    ''')
+    '''
+
+    queues = await bounded_monitor_query(
+        influx, queues_sql, site, w['from'], w['to'],
+        ('flow_id',),
+        {'bssid': 'last', 'depth_pkts': 'last', 'depth_bytes': 'last',
+         'sojourn_us': 'last', 'drops_ps': 'last',
+         'deadline_drops': 'sum', 'enq_pps': 'avg', 'deq_pps': 'avg'}
+    )
 
     # Retrieve flow names and SLA classes.
     names = {
@@ -7017,17 +7338,23 @@ async def scheduler(
     ]
 
     # Retrieve ACK feedback independently for each BSSID.
-    ack = await query_influx(influx, f'''
+    ack_sql = f'''
         SELECT
             bssid,
-            avg(lat_p95_ms) AS p95
+            avg(lat_p95_ms) AS p95,
+            count(lat_p95_ms) AS _n_p95
 
         FROM ack_fb
 
         WHERE {where}
 
         GROUP BY bssid
-    ''')
+    '''
+
+    ack = await bounded_monitor_query(
+        influx, ack_sql, site, w['from'], w['to'],
+        ('bssid',), {'p95': 'avg'}
+    )
 
     # Controller host performance.
     host_rows = await query_influx(influx, f'''
@@ -7093,7 +7420,7 @@ async def scheduler(
             literal(q['flowId']) for q in top
         )
 
-        qseries = await query_influx(influx, f'''
+        qseries_sql = f'''
             SELECT
 
                 flow_id,
@@ -7114,7 +7441,12 @@ async def scheduler(
 
             GROUP BY flow_id, bucket
             ORDER BY bucket
-        ''')
+        '''
+
+        qseries = await bounded_monitor_query(
+            influx, qseries_sql, site, w['from'], w['to'],
+            ('bucket', 'flow_id'), {'depth': 'last'}
+        )
 
         start = queue_chart['start']
         ms = queue_chart['stepMs']
@@ -7501,7 +7833,7 @@ RANGES = {
 
 BANDS = {'2.4 GHz', '5 GHz', '6 GHz'}
 
-SIGNAL_SAMPLE_MS = 20
+SIGNAL_SAMPLE_MS = SAMPLE_MS
 
 CACHE = {}
 
@@ -7726,7 +8058,8 @@ def flow_summary(rows):
         item = grouped.setdefault(
             key,
             {
-                'latencies': [],
+                'latency_sum': 0.0,
+                'latency_count': 0,
                 'offered': 0,
                 'lost': 0
             }
@@ -7734,8 +8067,11 @@ def flow_summary(rows):
 
         latency = number(r.get('latency'))
 
-        if latency is not None:
-            item['latencies'].append(latency)
+        n = int(r.get('latency_samples') or 0)
+
+        if latency is not None and n:
+            item['latency_sum'] += latency*n
+            item['latency_count'] += n
 
         item['offered'] += (
             number(r.get('offered')) or 0
@@ -7749,7 +8085,10 @@ def flow_summary(rows):
 
         key: {
 
-            'latency': mean(item['latencies']),
+            'latency': (
+                item['latency_sum']/item['latency_count']
+                if item['latency_count'] else None
+            ),
 
             'loss': (
                 100*item['lost']/item['offered']
@@ -7821,8 +8160,11 @@ async def build(request, key):
         'Per-client airtime, packet error rate and '
         'health score are not available.',
 
-        'Client latency is the mean of reported '
-        'flow p50 values.',
+        'Client latency is the observation-weighted mean of '
+        'reported flow p50 values, not a combined packet percentile.',
+
+        'Throughput represents observed sample rates. '
+        'Missing telemetry is not interpreted as zero traffic.',
 
         'Client counts represent stations observed '
         'in link telemetry, not confirmed live associations.'
@@ -7898,6 +8240,7 @@ async def build(request, key):
             flow_id,
 
             avg(lat_p50_ms) AS latency,
+            count(lat_p50_ms) AS latency_samples,
 
             sum(pkts) AS offered,
             sum(lost_pkts) AS lost
@@ -7920,6 +8263,7 @@ async def build(request, key):
             ) AS bucket,
 
             avg(lat_p50_ms) AS latency,
+            count(lat_p50_ms) AS latency_samples,
 
             sum(pkts) AS offered,
             sum(lost_pkts) AS lost

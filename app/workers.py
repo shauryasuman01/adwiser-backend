@@ -1,9 +1,15 @@
 # === workers/inventory_sync ===
 import asyncio
+import json
 import logging
+import math
+import uuid
+from datetime import datetime, timezone, timedelta
 
-from app.db import get_inventory
-from app.db import register_inventory
+from app.db import (
+    get_inventory, register_inventory, query_influx,
+    query_influx_windows, influx_time_filter
+)
 
 
 logger = logging.getLogger(__name__)
@@ -65,76 +71,80 @@ async def run_inventory_sync(
 
 
 # === schedule snapshot validation ===
-"""Validate detailed schedule snapshots."""
-import asyncio
-import json
-import logging
-
-from app.db import query_influx
-from app.db import parse_timestamp
-
-logger = logging.getLogger(__name__)
-
 
 def validate_snapshot(row):
-    """Validate allocation bounds and per-radio non-overlap.
+    """Validate schedule dimensions and non-overlap on each BSSID.
 
-    Returns the decoded allocation list. Values are microseconds and slot
-    indices. Invalid metadata is rejected as a whole rather than partially
-    persisted.
+    Detailed snapshots remain in InfluxDB. This function only validates
+    the snapshot selected by the Scheduler API.
     """
     allocations = json.loads(row['allocations_json'])
     total = int(row['total_slots'])
     slot_us = int(row['slot_us'])
-    if not isinstance(allocations,list) or len(allocations)>2000 or total<=0 or slot_us<=0:
+
+    if (
+        not isinstance(allocations, list)
+        or len(allocations) > 2000
+        or total <= 0
+        or slot_us <= 0
+    ):
         raise ValueError('invalid schedule dimensions')
+
     if int(row['superframe_us']) != total*slot_us:
         raise ValueError('slot duration does not fill superframe')
-    occupied = {}
+
     required = {
-        'bssid',
-        'flow_id',
-        'direction',
-        'sla_class',
-        'start_slot',
-        'slots_alloc',
-        'slots_used',
-        'start_us',
-        'len_us'
+        'bssid', 'flow_id', 'direction', 'sla_class',
+        'start_slot', 'slots_alloc', 'slots_used',
+        'start_us', 'len_us'
     }
+
+    intervals = {}
+
     for item in allocations:
-        if not isinstance(item,dict) or set(item)!=required:
+        if not isinstance(item, dict) or set(item) != required:
             raise ValueError('invalid allocation shape')
-        start=int(item['start_slot']); count=int(item['slots_alloc']); used=int(item['slots_used'])
-        if start<0 or count<=0 or not 0<=used<=count or start+count>total:
+
+        start = int(item['start_slot'])
+        count = int(item['slots_alloc'])
+        used = int(item['slots_used'])
+
+        if (
+            start < 0
+            or count <= 0
+            or not 0 <= used <= count
+            or start + count > total
+        ):
             raise ValueError('allocation outside superframe')
-        if int(item['start_us'])!=start*slot_us or int(item['len_us'])!=count*slot_us:
+
+        if (
+            int(item['start_us']) != start*slot_us
+            or int(item['len_us']) != count*slot_us
+        ):
             raise ValueError('allocation time does not match slots')
-        key = item['bssid']
-        slots=occupied.setdefault(key,set())
-        allocated=set(range(start,start+count))
-        if slots & allocated:
-            raise ValueError('overlapping allocation on one radio')
-        slots.update(allocated)
+
+        intervals.setdefault(item['bssid'], []).append(
+            (start, start + count)
+        )
+
+    # Avoid constructing one Python set entry for every allocated slot.
+    for occupied in intervals.values():
+        end = 0
+        for lower, upper in sorted(occupied):
+            if lower < end:
+                raise ValueError('overlapping allocation on one radio')
+            end = upper
+
     return allocations
 
 
-
-
-
-
-
-
-
 # === workers/alert_evaluator ===
-"""Evaluate only supported threshold rules on bounded telemetry windows."""
-import asyncio
-import json
-import logging
-import uuid
-from app.db import query_influx
+# Evaluate only supported threshold rules on bounded telemetry windows.
+# A two-second observation gap is a conservative initial tolerance,
+# not proof of continuous packet-level measurement.
+ALERT_MAX_GAP_MS = 2000
+ALERT_MAX_DURATION_S = 3600
 
-logger=logging.getLogger(__name__)
 SUPPORTED = {
     'ap_radio.util_busy_pct': (
         'ap_radio', 'bssid', 'util_busy_pct'
@@ -157,83 +167,351 @@ SUPPORTED = {
 }
 
 
-def triggered(value,operator,threshold):
-    if value is None or threshold is None:return False
-    return {'>':lambda:value>threshold,'<':lambda:value<threshold,'=':lambda:value==threshold,
-            '>=':lambda:value>=threshold,'<=':lambda:value<=threshold}[operator]()
+def triggered(value, operator, threshold):
+    if value is None or threshold is None:
+        return False
+
+    try:
+        value = float(value)
+        threshold = float(threshold)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+    if not math.isfinite(value) or not math.isfinite(threshold):
+        return False
+
+    return {
+        '>': lambda: value > threshold,
+        '<': lambda: value < threshold,
+        '=': lambda: value == threshold,
+        '>=': lambda: value >= threshold,
+        '<=': lambda: value <= threshold
+    }[operator]()
 
 
-async def evaluate_once(pool,influx):
-    from app.api import predicate, now_ms
-    # A transaction-level advisory lock coordinates multiple API workers.
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            if not await conn.fetchval('SELECT pg_try_advisory_xact_lock(417392001)'):
-                return 0
-            rules=await conn.fetch('SELECT * FROM alert_rule WHERE enabled IS TRUE ORDER BY rule_id')
-            sites=await conn.fetch('SELECT site_id FROM site')
-            changes=0
-            now=now_ms()
-            for site in sites:
-                sid=site['site_id']
-                for rule in rules:
-                    spec=SUPPORTED.get(rule['metric'])
-                    if not spec or rule['threshold'] is None:continue
-                    table,entity,metric=spec
-                    span=max(rule['duration_s'],10)*1000
-                    where = (
-                        predicate(sid, now-span-2000, now)
-                        + f" AND {metric} IS NOT NULL"
+async def alert_observations(influx, site, rule):
+    """Find the trailing observed violation streak per entity.
+
+    Every accepted one-second bucket must contain only violations.
+    Missing observations or a nonviolating bucket break the streak.
+    A mixed bucket can start a new streak at its latest sample only.
+    """
+    from app.api import epoch, literal, now_ms
+
+    spec = SUPPORTED[rule['metric']]
+    table, entity, metric = spec
+    duration = int(rule['duration_s'])
+    operator = rule['operator']
+    threshold = float(rule['threshold'])
+
+    end_ms = now_ms()
+    start_ms = end_ms - (
+        max(duration, 1)*1000 + 2*ALERT_MAX_GAP_MS
+    )
+
+    def build_sql(lower, upper):
+        where = (
+            f"site_id={literal(site)} AND "
+            f"{influx_time_filter(lower, upper)} "
+            f"AND {metric} IS NOT NULL"
+        )
+
+        return f"""
+            SELECT
+                {entity} AS entity_id,
+                date_bin(INTERVAL '1 seconds', time) AS bucket,
+                min(time) AS first_seen,
+                max(time) AS last_seen,
+                min({metric}) AS minimum,
+                max({metric}) AS maximum,
+                last_value({metric} ORDER BY time) AS latest
+            FROM {table}
+            WHERE {where}
+            GROUP BY entity_id, bucket
+            ORDER BY bucket, entity_id
+            LIMIT 20001
+        """
+
+    states = {}
+
+    async for rows, _, _ in query_influx_windows(
+        influx,
+        datetime.fromtimestamp(start_ms/1000, timezone.utc),
+        datetime.fromtimestamp(end_ms/1000, timezone.utc),
+        build_sql,
+        span=timedelta(seconds=60),
+        max_rows=20000
+    ):
+        for row in rows:
+            eid = row['entity_id']
+            first = epoch(row['first_seen'])
+            last = epoch(row['last_seen'])
+
+            if first is None or last is None or first > last:
+                raise RuntimeError('Invalid alert observation interval')
+
+            if eid not in states:
+                if len(states) >= 100000:
+                    raise RuntimeError('Alert entity budget exceeded')
+                states[eid] = {
+                    'since': None, 'last': None, 'latest': None
+                }
+
+            state = states[eid]
+
+            all_violate = (
+                triggered(row['minimum'], operator, threshold)
+                and triggered(row['maximum'], operator, threshold)
+            )
+            latest_violates = triggered(
+                row['latest'], operator, threshold
+            )
+
+            if all_violate and latest_violates:
+                if (
+                    state['since'] is None
+                    or state['last'] is None
+                    or first - state['last'] > ALERT_MAX_GAP_MS
+                ):
+                    state['since'] = first
+
+            elif latest_violates:
+                # The exact beginning inside a mixed bucket is unknown.
+                state['since'] = last
+
+            else:
+                state['since'] = None
+
+            state['last'] = last
+            state['latest'] = row['latest']
+
+    return states
+
+
+async def evaluate_once(pool, influx):
+    from app.api import now_ms
+
+    rules = await pool.fetch(
+        'SELECT * FROM alert_rule WHERE enabled IS TRUE ORDER BY rule_id'
+    )
+    sites = await pool.fetch('SELECT site_id FROM site ORDER BY site_id')
+    changes = 0
+
+    for site in sites:
+        sid = site['site_id']
+
+        for rule in rules:
+            if (
+                rule['metric'] not in SUPPORTED
+                or rule['threshold'] is None
+            ):
+                continue
+
+            if rule['duration_s'] > ALERT_MAX_DURATION_S:
+                logger.warning(
+                    'Alert duration exceeds evaluation budget: %s',
+                    rule['rule_id']
+                )
+                continue
+
+            try:
+                # Do not hold a PostgreSQL transaction during InfluxDB I/O.
+                observations = await alert_observations(influx, sid, rule)
+            except Exception:
+                logger.exception(
+                    'Alert telemetry query failed: site=%s rule=%s',
+                    sid, rule['rule_id']
+                )
+                continue
+
+            if not observations:
+                continue
+
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    if not await conn.fetchval(
+                        'SELECT pg_try_advisory_xact_lock(417392001)'
+                    ):
+                        continue
+
+                    # A rule may have been edited while telemetry was read.
+                    current_rule = await conn.fetchrow(
+                        'SELECT * FROM alert_rule WHERE rule_id=$1 FOR SHARE',
+                        rule['rule_id']
                     )
-                    # min/max over the duration proves sustained conditions; one
-                    # sample alone cannot satisfy a 30 or 60 second rule.
-                    rows=await query_influx(influx,f'''SELECT {entity} AS entity_id,min(time) AS first_seen,max(time) AS last_seen,
-                      min({metric}) AS minimum,max({metric}) AS maximum,
-                      last_value({metric} ORDER BY time) AS latest FROM {table} WHERE {where} GROUP BY {entity}''')
-                    for r in rows:
-                        eid=r['entity_id']; first=r.get('first_seen'); last=r.get('last_seen')
-                        from app.api import epoch
-                        recent=last is not None and now-epoch(last)<=5000
-                        observed=first is not None and epoch(first)<=now-rule['duration_s']*1000
-                        value=(r['minimum'] if rule['operator'] in ('>','>=') else
-                               r['maximum'] if rule['operator'] in ('<','<=') else
-                               r['minimum'] if r['minimum']==r['maximum'] else None)
-                        active=await conn.fetchrow('''SELECT * FROM alert WHERE site_id=$1 AND rule_id=$2 AND entity_id=$3
-                         AND ended_at IS NULL AND status<>'resolved' FOR UPDATE''',sid,rule['rule_id'],eid)
-                        latest_alert=await conn.fetchrow('''SELECT * FROM alert WHERE site_id=$1 AND rule_id=$2 AND entity_id=$3
-                          ORDER BY started_at DESC LIMIT 1''',sid,rule['rule_id'],eid)
-                        cleared_after_end=False
+
+                    if current_rule is None or dict(current_rule) != dict(rule):
+                        continue
+
+                    now = now_ms()
+                    threshold = float(rule['threshold'])
+                    operator = rule['operator']
+
+                    for eid, observation in observations.items():
+                        last = observation['last']
+                        since = observation['since']
+                        value = observation['latest']
+
+                        recent = (
+                            last is not None
+                            and 0 <= now-last <= ALERT_MAX_GAP_MS
+                        )
+
+                        if not recent:
+                            # Missing telemetry cannot clear or raise alerts.
+                            continue
+
+                        violation = triggered(value, operator, threshold)
+                        condition = (
+                            violation and since is not None
+                            and last-since >= rule['duration_s']*1000
+                        )
+
+                        if violation and not condition:
+                            continue
+
+                        active = await conn.fetchrow("""
+                            SELECT * FROM alert
+                            WHERE site_id=$1 AND rule_id=$2
+                              AND entity_id=$3 AND entity_type=$4
+                              AND ended_at IS NULL AND status<>'resolved'
+                            FOR UPDATE
+                        """, sid, rule['rule_id'], eid, rule['entity_type'])
+
+                        if condition and active:
+                            continue
+
+                        latest_alert = await conn.fetchrow("""
+                            SELECT * FROM alert
+                            WHERE site_id=$1 AND rule_id=$2
+                              AND entity_id=$3 AND entity_type=$4
+                            ORDER BY started_at DESC, alert_id DESC
+                            LIMIT 1
+                            FOR UPDATE
+                        """, sid, rule['rule_id'], eid, rule['entity_type'])
+
+                        # Do not act on observations older than a newer
+                        # lifecycle change committed during the query.
+                        if latest_alert:
+                            boundary = max(
+                                (
+                                    t for t in (
+                                        latest_alert['started_at'],
+                                        latest_alert['ended_at'],
+                                        latest_alert['resolved_at']
+                                    ) if t is not None
+                                ),
+                                default=None
+                            )
+
+                            if (
+                                boundary is not None
+                                and boundary.timestamp()*1000 > last
+                            ):
+                                continue
+
+                        cleared_after_end = False
+
                         if latest_alert and latest_alert['ended_at']:
-                            cleared_after_end=await conn.fetchval('''SELECT EXISTS(SELECT 1 FROM event WHERE site_id=$1 AND type='alert_cleared'
-                              AND details->>'alert_id'=$2 AND ts >= $3)''',sid,latest_alert['alert_id'],latest_alert['ended_at'])
-                        condition=recent and observed and triggered(value,rule['operator'],float(rule['threshold']))
-                        context=json.dumps({'metric':rule['metric'],'value':value,'threshold':float(rule['threshold'])})
-                        if condition and not active and latest_alert and latest_alert['status']!='resolved' and latest_alert['ended_at']:
-                            # A cleared but manually unresolved condition is the
-                            # same lifecycle. Reopen it instead of accumulating
-                            # a new open row for every telemetry oscillation.
-                            aid=latest_alert['alert_id']
-                            await conn.execute('UPDATE alert SET ended_at=NULL,context=$2::jsonb WHERE alert_id=$1',aid,context)
-                            await conn.execute('''INSERT INTO event(event_id,site_id,type,severity,entity_type,entity_id,message,details)
-                              VALUES($1,$2,'alert_raised',$3,$4,$5,$6,$7::jsonb)''','evt-'+uuid.uuid4().hex,sid,rule['severity'],rule['entity_type'],eid,'Alert condition reoccurred',json.dumps({'alert_id':aid}))
-                            changes+=1
-                        elif condition and not active and (not latest_alert or (latest_alert['status']=='resolved' and cleared_after_end)):
-                            aid='al-'+uuid.uuid4().hex
-                            await conn.execute('''INSERT INTO alert(alert_id,site_id,rule_id,source,title,severity,entity_type,entity_id,started_at,context)
-                              VALUES($1,$2,$3,'rule',$4,$5,$6,$7,now(),$8::jsonb) ON CONFLICT DO NOTHING''',aid,sid,rule['rule_id'],rule['name'],rule['severity'],rule['entity_type'],eid,context)
-                            await conn.execute('''INSERT INTO event(event_id,site_id,type,severity,entity_type,entity_id,message,details)
-                              VALUES($1,$2,'alert_raised',$3,$4,$5,$6,$7::jsonb)''','evt-'+uuid.uuid4().hex,sid,rule['severity'],rule['entity_type'],eid,rule['name'],json.dumps({'alert_id':aid}))
-                            changes+=1
-                        elif latest_alert and recent and not triggered(r.get('latest'),rule['operator'],float(rule['threshold'])) and (active or not cleared_after_end):
-                            target=active or latest_alert
-                            if active: await conn.execute('UPDATE alert SET ended_at=now() WHERE alert_id=$1',target['alert_id'])
-                            await conn.execute('''INSERT INTO event(event_id,site_id,type,severity,entity_type,entity_id,message,details)
-                              VALUES($1,$2,'alert_cleared',$3,$4,$5,$6,$7::jsonb)''','evt-'+uuid.uuid4().hex,sid,rule['severity'],rule['entity_type'],eid,'Alert condition cleared',json.dumps({'alert_id':target['alert_id']}))
-                            changes+=1
-            return changes
+                            cleared_after_end = await conn.fetchval("""
+                                SELECT EXISTS(
+                                    SELECT 1 FROM event
+                                    WHERE site_id=$1
+                                      AND type='alert_cleared'
+                                      AND details->>'alert_id'=$2
+                                      AND ts >= $3
+                                )
+                            """, sid, latest_alert['alert_id'],
+                                latest_alert['ended_at'])
+
+                        context = json.dumps({
+                            'metric': rule['metric'],
+                            'value': value,
+                            'threshold': threshold,
+                            'observation_since_ms': since,
+                            'observation_last_ms': last
+                        })
+
+                        event_type = None
+                        message = None
+                        aid = None
+
+                        if condition and not active:
+                            if (
+                                latest_alert
+                                and latest_alert['status'] != 'resolved'
+                                and latest_alert['ended_at']
+                            ):
+                                aid = latest_alert['alert_id']
+                                await conn.execute("""
+                                    UPDATE alert
+                                    SET ended_at=NULL, context=$2::jsonb
+                                    WHERE alert_id=$1
+                                """, aid, context)
+                                event_type = 'alert_raised'
+                                message = 'Alert condition reoccurred'
+
+                            elif not latest_alert or (
+                                latest_alert['status'] == 'resolved'
+                                and cleared_after_end
+                            ):
+                                aid = 'al-'+uuid.uuid4().hex
+                                inserted = await conn.fetchval("""
+                                    INSERT INTO alert(
+                                        alert_id,site_id,rule_id,source,
+                                        title,severity,entity_type,entity_id,
+                                        started_at,context
+                                    )
+                                    VALUES(
+                                        $1,$2,$3,'rule',$4,$5,$6,$7,
+                                        now(),$8::jsonb
+                                    )
+                                    ON CONFLICT DO NOTHING
+                                    RETURNING alert_id
+                                """, aid, sid, rule['rule_id'],
+                                    rule['name'], rule['severity'],
+                                    rule['entity_type'], eid, context)
+
+                                if inserted is not None:
+                                    event_type = 'alert_raised'
+                                    message = rule['name']
+
+                        elif (
+                            not violation
+                            and latest_alert
+                            and (active or not cleared_after_end)
+                        ):
+                            target = active or latest_alert
+                            aid = target['alert_id']
+
+                            if active:
+                                await conn.execute("""
+                                    UPDATE alert SET ended_at=now()
+                                    WHERE alert_id=$1
+                                """, aid)
+
+                            event_type = 'alert_cleared'
+                            message = 'Alert condition cleared'
+
+                        if event_type is not None:
+                            await conn.execute("""
+                                INSERT INTO event(
+                                    event_id,site_id,type,severity,
+                                    entity_type,entity_id,message,details
+                                )
+                                VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb)
+                            """, 'evt-'+uuid.uuid4().hex, sid,
+                                event_type, rule['severity'],
+                                rule['entity_type'], eid, message,
+                                json.dumps({'alert_id': aid}))
+                            changes += 1
+
+    return changes
 
 
 async def run_alert_evaluator(pool,influx,stop_event,interval_s=10):
+    if interval_s <= 0:
+        raise ValueError('Invalid alert evaluation interval')
     while not stop_event.is_set():
         try:await evaluate_once(pool,influx)
         except Exception:logger.exception('Alert evaluation failed')
@@ -243,7 +521,10 @@ async def run_alert_evaluator(pool,influx,stop_event,interval_s=10):
 
 # === station association lifecycle ===
 
-from datetime import datetime, timezone, timedelta
+# Known state timestamps are consumed by APIs with a three-second
+# freshness check. Keep routine writes below that threshold.
+ASSOCIATION_REFRESH = timedelta(milliseconds=1500)
+UNKNOWN_REFRESH = timedelta(seconds=10)
 
 
 async def sync_associations_once(pool, influx):
@@ -360,6 +641,7 @@ async def sync_associations_once(pool, influx):
                         continue
 
                     before = old['status'] if old else 'Unknown'
+                    interrupted = False
                     old_bssid = old['bssid'] if old else None
                     old_base = old['base_mac'] if old else None
 
@@ -385,6 +667,7 @@ async def sync_associations_once(pool, influx):
                         )
 
                         before = 'Unknown'
+                        interrupted = True
 
                     bssid = memberships.get(mac)
                     base = devices.get(bssid)
@@ -409,6 +692,13 @@ async def sync_associations_once(pool, influx):
                         else old['last_confirmed_at'] if old
                         else None
                     )
+
+                    if old and old['last_confirmed_at'] is not None:
+                        last_confirmed = max(
+                            t for t in (
+                                last_confirmed, old['last_confirmed_at']
+                            ) if t is not None
+                        )
 
                     same = (
                         current == before
@@ -500,6 +790,18 @@ async def sync_associations_once(pool, influx):
                                 observed_at
                             )
 
+                    refresh = (
+                        UNKNOWN_REFRESH
+                        if current == 'Unknown' else ASSOCIATION_REFRESH
+                    )
+
+                    if (
+                        old and same and not interrupted
+                        and base == old_base
+                        and observed_at - old['checked_at'] < refresh
+                    ):
+                        continue
+
                     updates.append((
                         site, mac, current,
                         bssid, base,
@@ -530,6 +832,8 @@ async def sync_associations_once(pool, influx):
                         observed_since = EXCLUDED.observed_since,
                         last_confirmed_at = EXCLUDED.last_confirmed_at,
                         checked_at = EXCLUDED.checked_at
+                    WHERE client_association_state.checked_at
+                        < EXCLUDED.checked_at
                 """, updates)
 
                 await conn.executemany("""
@@ -548,6 +852,9 @@ async def sync_associations_once(pool, influx):
 async def run_association_sync(
     pool, influx, stop_event, interval_s=1
 ):
+
+    if interval_s <= 0:
+        raise ValueError('Invalid association interval')
 
     logger.info('Association lifecycle worker started')
 

@@ -1,4 +1,7 @@
 # === database/postgres.py ===
+import asyncio
+from datetime import datetime, timezone, timedelta
+
 import asyncpg
 
 from app import config as env
@@ -28,7 +31,17 @@ async def check_postgres(pool):
 # === database/influx.py ===
 import httpx
 
-from app import config as env
+
+# Bound all InfluxDB requests through this module. The limit is per
+# backend process, not a server-wide InfluxDB configuration.
+INFLUX_MAX_CONCURRENT_QUERIES = env.bounded_int(
+    "INFLUX_MAX_CONCURRENT_QUERIES", 4, 1, 32
+)
+INFLUX_QUERY_SLOTS = asyncio.Semaphore(INFLUX_MAX_CONCURRENT_QUERIES)
+
+INFLUX_MAX_WINDOWS = 1024
+INFLUX_MIN_WINDOW = timedelta(milliseconds=1)
+INFLUX_MAX_SPLITS = 32
 
 
 def create_client():
@@ -62,23 +75,30 @@ class InfluxQueryError(RuntimeError):
 
 
 async def query_influx(client, sql):
+    """Run a single SQL query with process-wide concurrency control."""
 
-    response = await client.get(
-        "/api/v3/query_sql",
-        params={
-            "db": env.INFLUX_DATABASE,
-            "q": sql,
-            "format": "json"
-        }
-    )
-
-    if not response.is_success:
-        raise InfluxQueryError(
-            response.status_code,
-            response.text
+    async with INFLUX_QUERY_SLOTS:
+        response = await client.get(
+            "/api/v3/query_sql",
+            params={
+                "db": env.INFLUX_DATABASE,
+                "q": sql,
+                "format": "json"
+            }
         )
 
-    return response.json()
+        if not response.is_success:
+            raise InfluxQueryError(
+                response.status_code,
+                response.text
+            )
+
+        rows = response.json()
+
+        if not isinstance(rows, list):
+            raise RuntimeError("Unexpected InfluxDB JSON response")
+
+        return rows
 
 
 def influx_time(value):
@@ -110,21 +130,30 @@ async def query_influx_window(
     build_sql,
     max_rows=None
 ):
-    """Return a successful bounded prefix and its end timestamp.
+    """Read a bounded prefix of [start, end).
 
-    The caller must continue from the returned end timestamp
-    to process the remaining interval.
+    If InfluxDB rejects the number of scanned files, halve the window.
+    When max_rows is supplied, build_sql must request at least
+    max_rows + 1 rows (or all rows) to detect an oversized response.
+
+    The returned boundary is exclusive. The caller must consume the
+    remaining interval. Never silently discard an unsuccessful window.
     """
 
-    from datetime import timedelta
+    if start.tzinfo is None or end.tzinfo is None:
+        raise ValueError("Timezone-aware timestamps required")
 
     if start >= end:
         raise ValueError("Invalid query time range")
 
-    for attempt in range(21):
+    if max_rows is not None and max_rows < 1:
+        raise ValueError("max_rows must be positive")
+
+    failure = None
+
+    for _ in range(INFLUX_MAX_SPLITS + 1):
 
         try:
-
             rows = await query_influx(
                 client,
                 build_sql(start, end)
@@ -133,19 +162,81 @@ async def query_influx_window(
             if max_rows is None or len(rows) <= max_rows:
                 return rows, end
 
-        except InfluxQueryError as exc:
+            failure = RuntimeError(
+                "InfluxDB result exceeded the permitted batch size"
+            )
 
+        except InfluxQueryError as exc:
             if not exc.file_limit:
                 raise
 
-        if end - start <= timedelta(milliseconds=1):
+            failure = exc
+
+        width = end - start
+
+        if width <= INFLUX_MIN_WINDOW:
             break
 
-        end = start + (end - start) / 2
+        next_end = start + max(
+            width / 2, INFLUX_MIN_WINDOW
+        )
+
+        if not start < next_end < end:
+            break
+
+        end = next_end
 
     raise RuntimeError(
-        "Query cannot be safely reduced further"
-    )
+        "InfluxDB query cannot be safely reduced further"
+    ) from failure
+
+
+async def query_influx_windows(
+    client,
+    start,
+    end,
+    build_sql,
+    *,
+    span=timedelta(hours=1),
+    max_rows=None,
+    max_windows=INFLUX_MAX_WINDOWS
+):
+    """Yield (rows, lower, upper) for consecutive bounded windows.
+
+    Each window is half-open and disjoint. Consumers must merge
+    aggregates according to their semantics; averages and percentiles
+    must not be averaged indiscriminately across windows.
+    """
+
+    if start.tzinfo is None or end.tzinfo is None:
+        raise ValueError("Timezone-aware timestamps required")
+
+    if end < start or span <= timedelta(0) or max_windows < 1:
+        raise ValueError("Invalid query window configuration")
+
+    lower = start
+
+    for _ in range(max_windows):
+
+        if lower >= end:
+            return
+
+        upper = min(lower + span, end)
+
+        rows, covered_end = await query_influx_window(
+            client, lower, upper, build_sql,
+            max_rows=max_rows
+        )
+
+        if not lower < covered_end <= upper:
+            raise RuntimeError("Invalid InfluxDB window progress")
+
+        yield rows, lower, covered_end
+
+        lower = covered_end
+
+    if lower < end:
+        raise RuntimeError("InfluxDB query window budget exceeded")
 
 
 async def check_influx(client):
@@ -157,9 +248,6 @@ async def check_influx(client):
 
 
 # === repositories/inventory.py ===
-import asyncio
-
-
 
 INVENTORY_TABLES = {
     "aps": (
@@ -178,8 +266,6 @@ INVENTORY_TABLES = {
 
 
 async def get_latest_records(client, table, keys):
-
-    from datetime import timedelta
 
     partition = ", ".join(keys)
 
@@ -204,16 +290,17 @@ async def get_latest_records(client, table, keys):
                 WHERE {where}
             ) AS ranked
             WHERE row_num = 1
+            LIMIT 10001
         """
 
-    while start < end:
-
-        rows, covered_end = await query_influx_window(
-            client,
-            start,
-            end,
-            build_sql
-        )
+    async for rows, _, _ in query_influx_windows(
+        client,
+        start,
+        end,
+        build_sql,
+        span=timedelta(minutes=5),
+        max_rows=10000
+    ):
 
         for record in rows:
 
@@ -228,8 +315,6 @@ async def get_latest_records(client, table, keys):
                 >= parse_timestamp(previous["time"])
             ):
                 latest[key] = record
-
-        start = covered_end
 
     return list(latest.values())
 
@@ -252,8 +337,7 @@ async def get_inventory(client):
 
 import hashlib
 import json
-
-from datetime import datetime, timezone
+import re
 
 
 def parse_timestamp(value):
@@ -376,6 +460,22 @@ async def register_inventory(pool, inventory):
                     )
 
                 WHERE ap.site_id = EXCLUDED.site_id
+                    AND ROW(
+                        ap.ssid, ap.band, ap.channel,
+                        ap.channel_width_mhz,
+                        ap.configured_tx_power_dbm,
+                        ap.vendor, ap.model, ap.mgmt_ip,
+                        ap.fw_version, ap.agent_version
+                    ) IS DISTINCT FROM ROW(
+                        EXCLUDED.ssid, EXCLUDED.band, EXCLUDED.channel,
+                        EXCLUDED.channel_width_mhz,
+                        EXCLUDED.configured_tx_power_dbm,
+                        COALESCE(EXCLUDED.vendor, ap.vendor),
+                        COALESCE(EXCLUDED.model, ap.model),
+                        COALESCE(EXCLUDED.mgmt_ip, ap.mgmt_ip),
+                        COALESCE(EXCLUDED.fw_version, ap.fw_version),
+                        COALESCE(EXCLUDED.agent_version, ap.agent_version)
+                    )
 
             """, [
 
@@ -407,8 +507,6 @@ async def register_inventory(pool, inventory):
                 if base_mac is None:
                     continue
 
-                import re
-
                 if (
                     not isinstance(base_mac, str)
                     or not re.fullmatch(
@@ -423,43 +521,48 @@ async def register_inventory(pool, inventory):
                 site_id = row["site_id"]
                 bssid = row["bssid"]
 
-                physical = await conn.fetchval("""
-                    INSERT INTO physical_ap (
-                        base_mac,
-                        site_id
-                    )
-                    VALUES (
-                        $1::text::macaddr,
-                        $2
-                    )
-                    ON CONFLICT (base_mac)
-                    DO UPDATE SET
-                        site_id = physical_ap.site_id
-                    WHERE physical_ap.site_id = EXCLUDED.site_id
-                    RETURNING base_mac::text
+                await conn.execute("""
+                    INSERT INTO physical_ap (base_mac, site_id)
+                    VALUES ($1::text::macaddr, $2)
+                    ON CONFLICT (base_mac) DO NOTHING
                 """, base_mac, site_id)
 
-                if physical is None:
+                physical_site = await conn.fetchval("""
+                    SELECT site_id
+                    FROM physical_ap
+                    WHERE base_mac = $1::text::macaddr
+                    FOR UPDATE
+                """, base_mac)
+
+                if physical_site != site_id:
                     raise ValueError(
                         f"Physical AP belongs to another site: {base_mac}"
                     )
 
-                registered = await conn.fetchval("""
-                    UPDATE ap
-                    SET base_mac = $3::text::macaddr
+                registered = await conn.fetchrow("""
+                    SELECT base_mac::text AS base_mac
+                    FROM ap
                     WHERE site_id = $1
                       AND bssid = $2::text::macaddr
-                      AND (
-                          base_mac IS NULL
-                          OR base_mac = $3::text::macaddr
-                      )
-                    RETURNING bssid::text
-                """, site_id, bssid, base_mac)
+                    FOR UPDATE
+                """, site_id, bssid)
 
-                if registered is None:
+                if (
+                    registered is None
+                    or registered["base_mac"] not in (None, base_mac)
+                ):
                     raise ValueError(
                         f"Conflicting physical AP mapping: {bssid}"
                     )
+
+                if registered["base_mac"] is None:
+                    await conn.execute("""
+                        UPDATE ap
+                        SET base_mac = $3::text::macaddr
+                        WHERE site_id = $1
+                          AND bssid = $2::text::macaddr
+                          AND base_mac IS NULL
+                    """, site_id, bssid, base_mac)
 
 
             # ==========================================
@@ -512,9 +615,21 @@ async def register_inventory(pool, inventory):
 
                     mac_randomised = EXCLUDED.mac_randomised
 
-                WHERE client.last_seen IS NULL
-
+                WHERE (
+                    client.last_seen IS NULL
                     OR EXCLUDED.last_seen >= client.last_seen
+                )
+                AND ROW(
+                    client.last_seen, client.first_seen,
+                    client.hostname, client.ip,
+                    client.device_type, client.mac_randomised
+                ) IS DISTINCT FROM ROW(
+                    GREATEST(client.last_seen, EXCLUDED.last_seen),
+                    LEAST(client.first_seen, EXCLUDED.first_seen),
+                    COALESCE(EXCLUDED.hostname, client.hostname),
+                    COALESCE(EXCLUDED.ip, client.ip),
+                    EXCLUDED.device_type, EXCLUDED.mac_randomised
+                )
 
             """, [
 
@@ -581,6 +696,18 @@ async def register_inventory(pool, inventory):
 
                         max_jitter_ms =
                             EXCLUDED.max_jitter_ms
+
+                    WHERE ROW(
+                        sla_class.lat_bound_ms,
+                        sla_class.min_thpt_mbps,
+                        sla_class.max_loss_pct,
+                        sla_class.max_jitter_ms
+                    ) IS DISTINCT FROM ROW(
+                        EXCLUDED.lat_bound_ms,
+                        EXCLUDED.min_thpt_mbps,
+                        EXCLUDED.max_loss_pct,
+                        EXCLUDED.max_jitter_ms
+                    )
 
                 """,
 
@@ -653,6 +780,9 @@ async def register_inventory(pool, inventory):
                         flow.sla_class_id,
                         EXCLUDED.sla_class_id
                     )
+
+                WHERE flow.sla_class_id IS NULL
+                    AND EXCLUDED.sla_class_id IS NOT NULL
 
             """, [
 

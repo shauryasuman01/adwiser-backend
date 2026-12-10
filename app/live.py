@@ -4,7 +4,7 @@ import re
 from urllib.parse import parse_qsl, quote_plus, unquote, urlsplit
 
 BASE = '/api/v1/adwiser'
-QUERY = {'site', 'range', 'from', 'to', 'version'}
+QUERY = {'site', 'range', 'from', 'to', 'version', 'runId'}
 ROUTE = re.compile(r'/(?:overview|scheduler|alerts|(?:aps|clients|flows)(?:/[A-Za-z0-9._:-]{1,100})?)\Z')
 
 
@@ -26,11 +26,11 @@ def canonical_path(raw):
             return None
         if '%' in parts.path and not re.fullmatch(r'(?:[A-Za-z0-9/._:-]|%[0-9A-Fa-f]{2})+', parts.path):
             return None
-        params = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=5, errors='strict')
+        params = parse_qsl(parts.query, keep_blank_values=True, max_num_fields=6, errors='strict')
         keys = [k for k, _ in params]
         if len(set(keys)) != len(keys) or set(keys) - QUERY:
             return None
-        if 'version' in keys and decoded != '/scheduler':
+        if {'version', 'runId'} & set(keys) and decoded != '/scheduler':
             return None
         query = '&'.join(f'{form_encode(k)}={form_encode(v)}' for k, v in sorted(params))
         return parts.path + ('?' + query if query else '')
@@ -40,7 +40,11 @@ def canonical_path(raw):
 
 def interval_seconds(path, permissions, normal_ms=5000, fast_ms=1000):
     params = dict(parse_qsl(urlsplit(path).query))
-    return (fast_ms if params.get('range', 'live') == 'live' and 'resolution.1s' in permissions else normal_ms) / 1000
+    if params.get('range', 'live') != 'live':
+        # Historical queries are expensive and do not require one-second updates.
+        return max(normal_ms / 1000, 60)
+
+    return (fast_ms if 'resolution.1s' in permissions else normal_ms) / 1000
 
 
 # === services/live_cache ===
@@ -52,6 +56,27 @@ import time
 
 
 logger = logging.getLogger(__name__)
+
+# Shared by both legacy and generalized WebSocket routes.
+# The database layer independently limits InfluxDB query concurrency.
+LIVE_BUILD_SLOTS = asyncio.Semaphore(2)
+
+
+def access_key(session):
+    """Immutable authorization context for a live snapshot.
+
+    Include identity and role, not merely the permission set. The optional
+    siteIds field is used when site-scoped authorization is provided.
+    """
+    user = session.get('user') or {}
+    sites = session.get('siteIds')
+
+    return (
+        str(user.get('userId')),
+        user.get('role'),
+        tuple(sorted(session.get('permissions') or [])),
+        None if sites is None else tuple(sorted(sites))
+    )
 
 
 class SnapshotCache:
@@ -70,12 +95,10 @@ class SnapshotCache:
         async with self.lock:
             now = time.monotonic()
 
-            # Keep an in-flight build shareable even if its cache interval elapses.
-            for cache_key, entry in list(self.entries.items()):
-                expires, task = entry
-
+            # Never evict a running build or give out an expired result.
+            for cache_key, (expires, task) in list(self.entries.items()):
                 if task.done() and expires <= now:
-                    self.entries.pop(cache_key)
+                    self.entries.pop(cache_key, None)
 
             entry = self.entries.get(key)
 
@@ -83,42 +106,58 @@ class SnapshotCache:
                 self.cache_misses += 1
 
                 if len(self.entries) >= self.max_entries:
-                    raise RuntimeError(
-                        "Live snapshot cache is full"
-                    )
+                    # Reclaim the oldest completed entry before rejecting work.
+                    completed = [
+                        (expires, cache_key)
+                        for cache_key, (expires, task) in self.entries.items()
+                        if task.done()
+                    ]
+
+                    if completed:
+                        _, oldest = min(completed, key=lambda item: item[0])
+                        self.entries.pop(oldest, None)
+                    else:
+                        raise RuntimeError("Live snapshot cache is full")
 
                 self.build_count += 1
 
-                logger.info(
-                    "Snapshot build #%d | hits=%d | misses=%d",
-                    self.build_count,
-                    self.cache_hits,
-                    self.cache_misses
-                )
+                async def build():
+                    async with LIVE_BUILD_SLOTS:
+                        return await builder()
 
                 task = asyncio.create_task(
-                    asyncio.wait_for(
-                        builder(),
-                        timeout=20
-                    )
+                    asyncio.wait_for(build(), timeout=60),
+                    name='legacy-live-snapshot'
                 )
 
-                self.entries[key] = (now + interval, task)
+                # Expiry is set after completion, not when a slow build starts.
+                self.entries[key] = (float('inf'), task)
+
+                def finished(done):
+                    current = self.entries.get(key)
+
+                    if done.cancelled():
+                        failed = True
+                    else:
+                        # Observe exceptions even if all waiting clients left.
+                        failed = done.exception() is not None
+
+                    if current and current[1] is done:
+                        if failed:
+                            self.entries.pop(key, None)
+                        else:
+                            self.entries[key] = (
+                                time.monotonic() + interval, done
+                            )
+
+                task.add_done_callback(finished)
             else:
                 self.cache_hits += 1
                 task = entry[1]
 
-        try:
-            # A disconnected caller must not cancel a build other callers share.
-            return await asyncio.shield(task)
-        except Exception:
-            async with self.lock:
-                current = self.entries.get(key)
+        # Disconnecting one waiter must not cancel a shared build.
+        return await asyncio.shield(task)
 
-                if current and current[1] is task:
-                    self.entries.pop(key, None)
-
-            raise
 
     async def close(self):
         async with self.lock:
@@ -164,6 +203,7 @@ class Subscriber:
     user_id: str
     token: str
     permissions: tuple
+    authorization: tuple
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=1))
     channel: Optional[tuple] = None
 
@@ -205,9 +245,13 @@ class LiveManager:
 
     @staticmethod
     def offer(peer, message):
-        # A slow peer gets the latest snapshot, never an unbounded backlog.
+        # Keep only the newest update, but never replace a termination.
         if peer.queue.full():
-            peer.queue.get_nowait()
+            previous = peer.queue.get_nowait()
+            if previous.get('type') == '_session_ended':
+                peer.queue.put_nowait(previous)
+                return
+
         peer.queue.put_nowait(message)
 
     def leave(self, peer):
@@ -223,7 +267,7 @@ class LiveManager:
                     channel.task.cancel()
 
     def join(self, peer, path):
-        key = (path, peer.permissions)
+        key = (path, peer.authorization)
         if peer.channel == key:
             return True
         self.leave(peer)
@@ -240,20 +284,46 @@ class LiveManager:
         if channel.task is None:
             channel.task = asyncio.create_task(self.run(channel), name='live-channel')
             self.tasks.add(channel.task)
-            channel.task.add_done_callback(self.tasks.discard)
+
+            def finished(task):
+                self.tasks.discard(task)
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        logger.error(
+                            'Live channel stopped unexpectedly',
+                            exc_info=(type(exc), exc, exc.__traceback__)
+                        )
+
+            channel.task.add_done_callback(finished)
         elif channel.last and asyncio.get_running_loop().time() - channel.last_at < channel.interval:
             self.offer(peer, channel.last)
         return True
 
     async def compute(self, channel):
-        # Each request gets a separate client/cookie jar; no session state is shared.
-        # The representative's permissions must match the actual REST response.
+        # Only peers belonging to the same user and authorization context
+        # share a computation. REST routes remain authoritative.
         for peer in tuple(channel.peers):
             if peer.channel != channel.key:
                 continue
             try:
-                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app, raise_app_exceptions=False), base_url='http://internal') as client:
-                    response = await asyncio.wait_for(client.get(BASE + channel.path, headers={'cookie': f'adw_session={peer.token}', 'accept': 'application/json'}), timeout=60)
+                async def build():
+                    async with LIVE_BUILD_SLOTS:
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(
+                                app=self.app, raise_app_exceptions=False
+                            ),
+                            base_url='http://internal'
+                        ) as client:
+                            return await client.get(
+                                BASE + channel.path,
+                                headers={
+                                    'cookie': f'adw_session={peer.token}',
+                                    'accept': 'application/json'
+                                }
+                            )
+
+                response = await asyncio.wait_for(build(), timeout=60)
                 self.builds += 1
                 if response.status_code == 401:
                     self.offer(peer, {'type': '_session_ended'})
@@ -269,7 +339,11 @@ class LiveManager:
                 if not isinstance(body, dict) or not isinstance(body.get('meta'), dict) or 'data' not in body:
                     return error_message(channel.path, 503, 'API_UNAVAILABLE', 'Unexpected API response.')
                 meta = body['meta']
-                if tuple(sorted(meta.get('permissions', []))) != channel.key[1] or str((meta.get('user') or {}).get('userId')) != peer.user_id:
+                if (
+                    tuple(sorted(meta.get('permissions', []))) != peer.permissions
+                    or str((meta.get('user') or {}).get('userId')) != peer.user_id
+                    or (meta.get('user') or {}).get('role') != peer.authorization[1]
+                ):
                     self.offer(peer, {'type': '_session_ended'})
                     continue
                 payload = {**body, 'meta': {k: v for k, v in meta.items() if k not in ('user', 'permissions')}}
@@ -294,14 +368,13 @@ class LiveManager:
                         channel.last = None
                     for peer in tuple(channel.peers):
                         if peer.channel == channel.key:
-                            # Never overwrite a queued session termination.
-                            if not peer.queue.empty():
-                                queued = peer.queue.get_nowait()
-                                if queued.get('type') == '_session_ended':
-                                    peer.queue.put_nowait(queued)
-                                    continue
                             self.offer(peer, message)
-                await asyncio.sleep(max(0.05, channel.interval - (clock() - start)))
+                # Avoid a tight retry loop when the database is overloaded.
+                delay = max(1.0, channel.interval - (clock() - start))
+                if message is None or message.get('type') != 'update':
+                    delay = max(delay, 5.0)
+
+                await asyncio.sleep(delay)
         finally:
             if self.channels.get(channel.key) is channel:
                 self.channels.pop(channel.key, None)
@@ -428,17 +501,18 @@ async def live_overview(ws: WebSocket):
             # Respect user permissions
 
             interval = (
-                1
+                manager.fast_ms
                 if "resolution.1s" in permissions
-                else 5
-            )
+                else manager.normal_ms
+            ) / 1000
 
-            # Cache grouped by site and permissions
+            # Share only across tabs with the same authorization context.
+            authorization = access_key(session)
 
             cache_key = (
                 "overview",
                 ws.query_params.get("site"),
-                tuple(sorted(permissions))
+                authorization
             )
 
             async def builder():
@@ -486,9 +560,7 @@ async def live_overview(ws: WebSocket):
 
                 # Do not send outdated permissions
 
-                if set(
-                    fresh_session["permissions"]
-                ) != set(permissions):
+                if access_key(fresh_session) != authorization:
 
                     continue
 
@@ -623,7 +695,17 @@ async def live_screens(ws: WebSocket):
         await _deny(ws, 503)
         return
     manager = ws.app.state.live_manager
-    peer = Subscriber(str(user['user_id']), ws.cookies['adw_session'], tuple(sorted(session['permissions'])))
+    token = ws.cookies.get('adw_session')
+    if not token:
+        await _deny(ws, 401)
+        return
+
+    peer = Subscriber(
+        str(user['user_id']),
+        token,
+        tuple(sorted(session['permissions'])),
+        access_key(session)
+    )
     if not manager.reserve(peer.user_id):
         await _deny(ws, 429)
         return
@@ -640,7 +722,7 @@ async def live_screens(ws: WebSocket):
             return False
         fresh = await asyncio.wait_for(session_response(ws.app.state.pg_pool, current), timeout=10)
         # Force a new login when grants change: client must rebuild its own UI permissions.
-        return tuple(sorted(fresh['permissions'])) == peer.permissions
+        return access_key(fresh) == peer.authorization
 
     try:
         await ws.accept()

@@ -1,10 +1,12 @@
 # === services/session.py ===
 import hashlib
 import secrets
+import re
 
 
 COOKIE_NAME = "adw_session"
 SESSION_DURATION = 43200
+SESSION_TOKEN_PATTERN = re.compile(r'[A-Za-z0-9_-]{43}\Z')
 
 PERMISSIONS = [
     "scheduler.view",
@@ -39,12 +41,13 @@ async def create_session(conn, user):
         )
         VALUES (
             $1, $2, $3,
-            NOW() + INTERVAL '12 hours'
+            NOW() + ($4::integer * INTERVAL '1 second')
         )
     """,
         hash_token(token),
         user["user_id"],
-        user["session_version"]
+        user["session_version"],
+        SESSION_DURATION
     )
 
     return token
@@ -54,7 +57,7 @@ async def get_current_user(request):
 
     token = request.cookies.get(COOKIE_NAME)
 
-    if not token or len(token) != 43:
+    if not token or not SESSION_TOKEN_PATTERN.fullmatch(token):
         return None
 
     pool = request.app.state.pg_pool
@@ -73,7 +76,7 @@ async def get_current_user(request):
 
 async def delete_session(pool, token):
 
-    if token:
+    if token and SESSION_TOKEN_PATTERN.fullmatch(token):
         await pool.execute("""
             DELETE FROM user_session
             WHERE token_hash = $1
@@ -122,6 +125,8 @@ async def session_response(pool, user):
             permissions = [
                 row["permission"]
                 for row in rows
+                if row["permission"] in PERMISSIONS
+                and row["permission"] != "admin.manage"
             ]
 
     return {
@@ -232,6 +237,12 @@ def require_permission(permission: str):
         if user["role"] == "superadmin":
             return user
 
+        # Account and role administration is reserved for Super Admin.
+        if permission == "admin.manage":
+            raise AuthError(
+                403, "FORBIDDEN", "Insufficient permission."
+            )
+
         pool = request.app.state.pg_pool
 
         allowed = await pool.fetchval("""
@@ -277,13 +288,42 @@ router = APIRouter(
     tags=["Authentication"]
 )
 
+# Preserve HTTP development. Use TLS and SESSION_COOKIE_SECURE=true
+# (or NODE_ENV=production) for deployment.
 SECURE_COOKIE = (
-    os.getenv("NODE_ENV") == "production"
+    os.getenv("NODE_ENV", "").strip().lower() == "production"
+    or os.getenv("SESSION_COOKIE_SECURE", "").strip().lower()
+    in {"1", "true", "yes", "on"}
 )
 
 DUMMY_HASH = hash_password(uuid.uuid4().hex)
 
 PASSWORD_LIMIT = asyncio.Semaphore(2)
+
+
+async def bounded_password_work(function, *args):
+    """Share the limit across login and account password hashing.
+
+    Cancelling an HTTP request cannot stop an executing Argon2 thread.
+    Keep the slot occupied until the thread finishes.
+    """
+    await PASSWORD_LIMIT.acquire()
+
+    try:
+        task = asyncio.create_task(
+            asyncio.to_thread(function, *args)
+        )
+    except BaseException:
+        PASSWORD_LIMIT.release()
+        raise
+
+    def completed(done):
+        PASSWORD_LIMIT.release()
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(completed)
+    return await asyncio.shield(task)
 
 
 def error_response(status, code, message):
@@ -316,10 +356,10 @@ async def login(request: Request):
         raw = bytearray()
 
         async for chunk in request.stream():
-            raw.extend(chunk)
-
-            if len(raw) > 8192:
+            if len(raw) + len(chunk) > 8192:
                 raise ValueError("Request too large")
+
+            raw.extend(chunk)
 
         body = json.loads(raw)
 
@@ -328,6 +368,9 @@ async def login(request: Request):
 
         if set(body) != {"email", "password"}:
             raise ValueError("Invalid fields")
+
+        if not isinstance(body["email"], str):
+            raise ValueError("Invalid email")
 
         email = body["email"].strip().lower()
         password = body["password"]
@@ -365,8 +408,10 @@ async def login(request: Request):
         if failures['email_count'] >= 5 or failures['address_count'] >= 20:
             return error_response(429,'RATE_LIMITED','Too many sign-in attempts. Try again later.')
         user = await conn.fetchrow('SELECT * FROM app_user WHERE LOWER(email)=$1',email)
-        async with PASSWORD_LIMIT:
-            valid = await asyncio.to_thread(verify_password,password,user['password_hash'] if user else DUMMY_HASH)
+        valid = await bounded_password_work(
+            verify_password, password,
+            user['password_hash'] if user else DUMMY_HASH
+        )
         if not user or not valid:
             await conn.execute('INSERT INTO login_failure(email,address) VALUES($1,$2)',email,address)
             return error_response(401,'INVALID_CREDENTIALS','Email or password is incorrect.')
@@ -383,6 +428,12 @@ async def login(request: Request):
             """,user['user_id'],user['password_hash'],user['session_version'])
         if fresh is None:
             return error_response(401,'INVALID_CREDENTIALS','Please sign in again.')
+        # Remove expired sessions for this account only.
+        await conn.execute("""
+            DELETE FROM user_session
+            WHERE user_id=$1 AND expires_at<=now()
+        """, fresh['user_id'])
+
         token = await create_session(conn, fresh)
 
     response = JSONResponse(
@@ -480,7 +531,6 @@ LABELS = {
     "export.csv": ("Export CSV", "Export view data"),
     "admin.manage": ("Manage accounts", "Manage users and role permissions"),
 }
-HASH_LIMIT = asyncio.Semaphore(2)
 
 
 def fail(status, code, message):
@@ -522,7 +572,11 @@ async def roles_data(db):
                              "locked": key == "admin.manage"} for key in PERMISSIONS],
             "roles": [{"role": role, "label": label, "editable": role != "superadmin",
                        "granted": list(PERMISSIONS) if role == "superadmin" else
-                       [r["permission"] for r in rows if r["role"] == role]} for role,label in ROLES.items()]}
+                       [r["permission"] for r in rows
+                        if r["role"] == role
+                        and r["permission"] in PERMISSIONS
+                        and r["permission"] != "admin.manage"]}
+                      for role,label in ROLES.items()]}
 
 
 async def get_scope(db, request):
@@ -571,8 +625,9 @@ async def view(db, request, actor, data, scope, window):
     counts = {"critical": 0, "warning": 0, "info": 0}
     for row in await db.fetch("SELECT severity,count(*) AS count FROM alert WHERE site_id=$1 AND ended_at IS NULL AND status<>'resolved' GROUP BY severity", chosen["site_id"]):
         counts[row["severity"]] = row["count"]
+    session = await session_response(db, actor)
     return JSONResponse(headers={"Cache-Control": "no-store"}, content={"meta": {
-        "user": public_user(actor), "permissions": list(PERMISSIONS),
+        "user": session["user"], "permissions": session["permissions"],
         "sites": [site_view(s) for s in sites], "site": site_view(chosen),
         "window": window, "generatedAt": time.time_ns() // 1_000_000,
         "source": "api", "openAlerts": counts,
@@ -603,8 +658,7 @@ def validate_user(body, partial=False):
 
 
 async def password_digest(password):
-    async with HASH_LIMIT:
-        return await asyncio.to_thread(hash_password, password)
+    return await bounded_password_work(hash_password, password)
 
 
 async def lock_admin(conn, request, actor):
@@ -716,10 +770,27 @@ async def update_role(role: str, request: Request, actor=Depends(admin_required)
     async with db.acquire() as conn, conn.transaction():
         await lock_admin(conn,request,actor)
         old = {r["permission"] for r in await conn.fetch("SELECT permission FROM role_permission WHERE role=$1",role)}
-        await conn.execute("DELETE FROM role_permission WHERE role=$1",role)
-        await conn.executemany("INSERT INTO role_permission(role,permission) VALUES($1,$2)",[(role,p) for p in next_grants])
-        await audit(conn,scope,actor,"role_access_changed",role,"Updated " + role + " permissions",
-                    {"added":sorted(set(next_grants)-old),"removed":sorted(old-set(next_grants))})
+        new = set(next_grants)
+        added, removed = sorted(new-old), sorted(old-new)
+
+        if removed:
+            await conn.execute("""
+                DELETE FROM role_permission
+                WHERE role=$1 AND permission=ANY($2::text[])
+            """, role, removed)
+
+        if added:
+            await conn.executemany("""
+                INSERT INTO role_permission(role,permission)
+                VALUES($1,$2)
+            """, [(role,p) for p in added])
+
+        if added or removed:
+            await audit(
+                conn, scope, actor, "role_access_changed", role,
+                "Updated " + role + " permissions",
+                {"added": added, "removed": removed}
+            )
     return await view(db,request,actor,await roles_data(db),scope,window)
 
 @admin_router.patch("/physical-aps/{base_mac}/location")
@@ -1141,4 +1212,3 @@ async def save_location(request: Request, actor=Depends(admin_required)):
             fail(400, "INVALID_REQUEST", "Unsupported location operation.")
 
     return {"data": {"success": True}}
-

@@ -7,11 +7,15 @@ import io
 import json
 import logging
 import re
+from datetime import datetime, timezone, timedelta
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import StreamingResponse
 
-from app.db import query_influx
+from app.db import (
+    query_influx, query_influx_window, query_influx_windows,
+    influx_time_filter, parse_timestamp
+)
 from app.auth import AuthError, require_user
 from app.api import scope, envelope
 from app.api import epoch, literal, predicate
@@ -29,6 +33,9 @@ MAC_PATTERN = re.compile(
 )
 
 EXPORT_PAGE_SIZE = 1000
+HISTORY_DAYS = 7
+HISTORY_MAX_QUERIES = 1024
+HISTORY_READ_SLOTS = asyncio.Semaphore(2)
 
 
 # ======================================================
@@ -274,14 +281,14 @@ CHARTS = {
                 'avg(jitter_ms)',
                 ['jitter_ms'],
                 'ms',
-                'Mean reported jitter'
+                'Mean reported latency spread'
             ),
 
             'throughput': metric(
                 'avg(thpt_mbps)',
                 ['thpt_mbps'],
                 'Mbps',
-                'Mean reported throughput'
+                'Mean observed throughput'
             ),
 
             'packets': metric(
@@ -344,7 +351,7 @@ CHARTS = {
                 'sum(count)',
                 ['count'],
                 'packets',
-                'Reported histogram count'
+                'Cumulative reported packet count'
             )
         }
     },
@@ -567,6 +574,344 @@ def custom_window(meta):
     return window
 
 
+
+def history_time(ms):
+    return datetime.fromtimestamp(ms / 1000, timezone.utc)
+
+
+def history_where(site, start, end):
+    return f"site_id={literal(site)} AND {influx_time_filter(start, end)}"
+
+
+async def history_prefix(influx, start, end, build_sql, max_rows=None):
+    async with HISTORY_READ_SLOTS:
+        return await query_influx_window(
+            influx, start, end, build_sql, max_rows=max_rows
+        )
+
+
+async def history_windows(
+    influx, start, end, build_sql,
+    span=timedelta(hours=1), max_rows=None
+):
+    """Use the shared bounded query iterator with a history-specific limit."""
+    iterator = query_influx_windows(
+        influx, start, end, build_sql,
+        span=span, max_rows=max_rows,
+        max_windows=HISTORY_MAX_QUERIES
+    )
+
+    try:
+        while True:
+            # Do not hold the history slot while yielding to the caller.
+            async with HISTORY_READ_SLOTS:
+                try:
+                    rows, _, _ = await anext(iterator)
+                except StopAsyncIteration:
+                    return
+
+            yield rows
+    finally:
+        await iterator.aclose()
+
+
+async def history_records(
+    influx, site, table, columns, condition,
+    order, start, end, limit, offset, previous
+):
+    """Return one globally ordered page without loading the entire range."""
+    lower, upper = history_time(start), history_time(end)
+
+    if previous is not None:
+        lower = max(lower, parse_timestamp(previous['time']))
+
+    cursor = cursor_filter(order, previous)
+    result = []
+    budget = HISTORY_MAX_QUERIES
+    span = timedelta(minutes=5)
+
+    def count_sql(a, b):
+        return (
+            f"SELECT count(*) AS n FROM {table} "
+            f"WHERE {history_where(site, a, b)} "
+            f"AND {condition}{cursor}"
+        )
+
+    while lower < upper and len(result) < limit:
+        budget -= 1
+        if budget < 0:
+            raise RuntimeError('Historical page query budget exceeded')
+
+        boundary = min(
+            lower + (timedelta(hours=1) if offset else span),
+            upper
+        )
+
+        if offset:
+            counts, boundary = await history_prefix(
+                influx, lower, boundary, count_sql
+            )
+            n = int(counts[0]['n']) if counts else 0
+
+            if offset >= n:
+                offset -= n
+                lower = boundary
+                continue
+
+        remaining = limit - len(result)
+
+        def page_sql(a, b):
+            return (
+                f"SELECT {columns} FROM {table} "
+                f"WHERE {history_where(site, a, b)} "
+                f"AND {condition}{cursor} "
+                f"ORDER BY {order} LIMIT {remaining} OFFSET {offset}"
+            )
+
+        rows, covered_end = await history_prefix(
+            influx, lower, boundary, page_sql
+        )
+
+        if offset and covered_end < boundary:
+            counts, counted_end = await history_prefix(
+                influx, lower, covered_end, count_sql
+            )
+            if counted_end != covered_end:
+                raise RuntimeError('Offset count/read split mismatch')
+
+            n = int(counts[0]['n']) if counts else 0
+            offset = max(0, offset - n)
+        else:
+            offset = 0
+
+        result.extend(rows)
+
+        span = (
+            timedelta(minutes=5) if rows
+            else min(span * 2, timedelta(hours=1))
+        )
+        lower = covered_end
+
+    return result
+
+
+async def history_bounds(influx, site, table, condition, start, end):
+    lower, upper = history_time(start), history_time(end)
+    span = timedelta(hours=6)
+
+    def build_sql(a, b):
+        return (
+            f"SELECT min(time) AS first, max(time) AS last FROM {table} "
+            f"WHERE {history_where(site, a, b)} AND {condition}"
+        )
+
+    first = None
+
+    async for rows in history_windows(
+        influx, lower, upper, build_sql, span=span
+    ):
+        if rows and rows[0].get('first') is not None:
+            first = epoch(rows[0]['first'])
+            break
+
+    if first is None:
+        return None, None
+
+    boundary = upper
+    first_window = max(lower, history_time(first))
+
+    while boundary > first_window:
+        left = max(first_window, boundary - span)
+        last = None
+
+        async for rows in history_windows(
+            influx, left, boundary, build_sql, span=span
+        ):
+            if rows and rows[0].get('last') is not None:
+                value = epoch(rows[0]['last'])
+                last = value if last is None else max(last, value)
+
+        if last is not None:
+            return first, last
+
+        boundary = left
+
+    return first, first
+
+
+def history_aggregate_plan(metrics):
+    """Convert explicitly supported metrics to mergeable partial states."""
+    plan, expressions = {}, []
+
+    for name, config in metrics.items():
+        sql = ' '.join(config['sql'].split())
+        key = f'm{len(plan)}'
+
+        ratio = re.fullmatch(
+            r'100\.0 \* sum\((\w+)\) / NULLIF\(sum\((\w+)\), 0\)',
+            sql, re.I
+        )
+        avg = re.fullmatch(r'avg\((.*)\)', sql, re.I)
+
+        if ratio:
+            num, den = ratio.groups()
+            plan[name] = ('ratio', key)
+            expressions += [
+                f'sum({num}) AS {key}_a',
+                f'sum({den}) AS {key}_b'
+            ]
+        elif avg:
+            expression = avg.group(1)
+            plan[name] = ('avg', key)
+            expressions += [
+                f'sum(CAST(({expression}) AS DOUBLE)) AS {key}_a',
+                f'count(({expression})) AS {key}_b'
+            ]
+        elif re.fullmatch(r'(sum\(\w+\)|count\(\*\))', sql, re.I):
+            plan[name] = ('sum', key)
+            expressions.append(f'{sql} AS {key}_a')
+        elif re.fullmatch(r'max\(\w+\)', sql, re.I):
+            plan[name] = ('max', key)
+            expressions.append(f'{sql} AS {key}_a')
+        elif re.fullmatch(r'last_value\(\w+ ORDER BY time\)', sql, re.I):
+            plan[name] = ('last', key)
+            expressions.append(f'{sql} AS {key}_a')
+        else:
+            raise RuntimeError(f'Unsupported historical aggregate: {name}')
+
+    return plan, expressions
+
+
+def history_merge(state, row, plan):
+    state['samples'] += int(row['samples'])
+    first, last = epoch(row['first_seen']), epoch(row['last_seen'])
+
+    state['first_seen'] = (
+        first if state['first_seen'] is None
+        else min(state['first_seen'], first)
+    )
+    state['last_seen'] = (
+        last if state['last_seen'] is None
+        else max(state['last_seen'], last)
+    )
+
+    for name, (kind, key) in plan.items():
+        a, b = row.get(key + '_a'), row.get(key + '_b')
+        prev = state['values'].get(name)
+
+        if kind == 'last':
+            if prev is None or last >= prev[0]:
+                state['values'][name] = (last, a)
+        elif kind == 'max':
+            if a is not None:
+                state['values'][name] = a if prev is None else max(a, prev)
+        elif kind == 'sum':
+            if a is not None:
+                state['values'][name] = a if prev is None else a + prev
+        else:
+            old_a, old_b = prev if prev is not None else (None, None)
+            state['values'][name] = (
+                old_a if a is None else a if old_a is None else old_a + a,
+                old_b if b is None else b if old_b is None else old_b + b
+            )
+
+
+def history_finalize(state, plan):
+    row = dict(
+        state['identity'],
+        samples=state['samples'],
+        first_seen=state['first_seen'],
+        last_seen=state['last_seen']
+    )
+
+    if 'bucket' in state:
+        row['bucket'] = state['bucket']
+
+    for name, (kind, _) in plan.items():
+        value = state['values'].get(name)
+
+        if value is not None and kind in ('avg', 'ratio'):
+            a, b = value
+            value = (
+                a / b * (100 if kind == 'ratio' else 1)
+                if a is not None and b else None
+            )
+        elif value is not None and kind == 'last':
+            value = value[1]
+
+        row[name] = value
+
+    return row
+
+
+async def history_charts(
+    influx, site, table, condition, groups, metrics, step, start, end
+):
+    """Compute charts and summary together from bounded aggregate results."""
+    plan, expressions = history_aggregate_plan(metrics)
+    group_sql = ','.join(groups)
+    selections = ','.join(
+        groups + [
+            'count(*) AS samples',
+            'min(time) AS first_seen',
+            'max(time) AS last_seen'
+        ] + expressions
+    )
+
+    def build_sql(a, b):
+        return (
+            f"SELECT date_bin(INTERVAL '{step} seconds', time) AS bucket, "
+            f"{selections} FROM {table} WHERE {history_where(site, a, b)} "
+            f"AND {condition} GROUP BY bucket,{group_sql} "
+            f"ORDER BY bucket,{group_sql} LIMIT 2001"
+        )
+
+    buckets, summaries = {}, {}
+    step_ms = step * 1000
+    aligned_start = start // step_ms * step_ms
+    bucket_count = (end - aligned_start + step_ms - 1) // step_ms
+
+    def empty(row, bucket=False):
+        state = {
+            'identity': {g: row[g] for g in groups},
+            'samples': 0,
+            'first_seen': None,
+            'last_seen': None,
+            'values': {}
+        }
+
+        if bucket:
+            state['bucket'] = epoch(row['bucket'])
+
+        return state
+
+    async for rows in history_windows(
+        influx, history_time(start), history_time(end), build_sql,
+        span=timedelta(hours=1), max_rows=2000
+    ):
+        for row in rows:
+            key = tuple(row[g] for g in groups)
+            bucket_key = (epoch(row['bucket']), key)
+
+            if key not in summaries:
+                if (len(summaries) + 1) * bucket_count > 16000 or len(summaries) >= 128:
+                    raise RuntimeError('History chart group limit exceeded')
+                summaries[key] = empty(row)
+
+            if bucket_key not in buckets:
+                if len(buckets) >= 16000:
+                    raise RuntimeError('History chart cell limit exceeded')
+                buckets[bucket_key] = empty(row, True)
+
+            history_merge(buckets[bucket_key], row, plan)
+            history_merge(summaries[key], row, plan)
+
+    return (
+        [history_finalize(buckets[k], plan) for k in sorted(buckets)],
+        [history_finalize(summaries[k], plan) for k in sorted(summaries)]
+    )
+
+
 # ======================================================
 # 4. DATABASE DISCOVERY
 # ======================================================
@@ -631,17 +976,24 @@ async def get_flow_ids(
     # Include historical flow identifiers.
     if 'flow_inventory' in tables:
 
-        historical = await query_influx(influx, f'''
-            SELECT DISTINCT flow_id
-            FROM flow_inventory
-            WHERE site_id={literal(site)}
-                AND mac={literal(mac)}
-        ''')
+        end = datetime.now(timezone.utc)
+        start = end - timedelta(days=HISTORY_DAYS)
 
-        ids.update(
-            r['flow_id']
-            for r in historical
-        )
+        def build_sql(lower, upper):
+            return (
+                "SELECT DISTINCT flow_id FROM flow_inventory WHERE "
+                f"{history_where(site, lower, upper)} AND mac={literal(mac)} "
+                "LIMIT 10001"
+            )
+
+        async for historical in history_windows(
+            influx, start, end, build_sql,
+            span=timedelta(hours=24), max_rows=10000
+        ):
+            ids.update(r['flow_id'] for r in historical)
+
+            if len(ids) > 10000:
+                raise RuntimeError('Client historical flow limit exceeded')
 
     return sorted(ids)
 
@@ -882,38 +1234,14 @@ async def fetch_records(
     if table not in tables:
         return []
 
-    where = predicate(site, start, end)
-
-    condition = identity_filter(
-        dataset, mac, flow_ids
-    )
-
+    condition = identity_filter(dataset, mac, flow_ids)
     order = DATASETS[dataset][1]
+    columns = 'time,bssid,oper_up' if dataset == 'association' else '*'
 
-    columns = (
-        'time,bssid,oper_up'
-        if dataset == 'association'
-        else '*'
+    return await history_records(
+        influx, site, table, columns, condition, order,
+        start, end, limit, offset, previous
     )
-
-    cursor = cursor_filter(
-        order, previous
-    )
-
-    return await query_influx(influx, f'''
-        SELECT {columns}
-
-        FROM {table}
-
-        WHERE {where}
-            AND {condition}
-            {cursor}
-
-        ORDER BY {order}
-
-        LIMIT {limit}
-        OFFSET {offset}
-    ''')
 
 
 def public_record(record, dataset, meta):
@@ -957,6 +1285,8 @@ async def history_availability(
     )
 
     available = []
+    history_end = meta['generatedAt']
+    history_start = history_end - HISTORY_DAYS * 86400000
 
     try:
 
@@ -977,29 +1307,13 @@ async def history_availability(
                 dataset, mac, flow_ids
             )
 
-            rows = await query_influx(influx, f'''
-                SELECT
-                    min(time) AS first,
-                    max(time) AS last
+            first, last = await history_bounds(
+                influx, site, table, condition, history_start, history_end
+            )
 
-                FROM {table}
-
-                WHERE site_id={literal(site)}
-                    AND {condition}
-            ''')
-
-            if rows and rows[0].get('first') is not None:
-
+            if first is not None:
                 available.append({
-                    'dataset': dataset,
-
-                    'from': epoch(
-                        rows[0]['first']
-                    ),
-
-                    'to': epoch(
-                        rows[0]['last']
-                    )
+                    'dataset': dataset, 'from': first, 'to': last
                 })
 
         event_range = await db.fetchrow('''
@@ -1010,6 +1324,8 @@ async def history_availability(
             FROM event
 
             WHERE site_id=$1
+                AND ts >= to_timestamp($4::double precision/1000)
+                AND ts < to_timestamp($5::double precision/1000)
 
                 AND (
                     (
@@ -1022,7 +1338,7 @@ async def history_availability(
                         AND entity_id=ANY($3::text[])
                     )
                 )
-        ''', site, mac, flow_ids)
+        ''', site, mac, flow_ids, history_start, history_end)
 
         if (
             event_range
@@ -1211,6 +1527,100 @@ async def client_history(
 # 9. CHART AND SUMMARY API
 # ======================================================
 
+
+def histogram_percentiles(rows):
+    """Interpret merged cumulative histogram rows per flow.
+
+    le_ms is a string tag. The highest available finite bound gives
+    the number of observations covered by that bound, not necessarily
+    all delivered packets. Never invent a denominator or an AP label.
+    """
+    import math
+
+    by_flow = {}
+
+    for row in rows:
+        flow = row.get('flow_id')
+        if flow is None:
+            continue
+
+        try:
+            bound = float(row['le_ms'])
+            count = row['packets']
+            samples = int(row['samples'])
+
+            if (
+                not math.isfinite(bound)
+                or bound < 0
+                or count is None
+                or int(count) != count
+                or count < 0
+                or samples <= 0
+            ):
+                raise ValueError('Invalid histogram row')
+
+            by_flow.setdefault(flow, []).append(
+                (bound, int(count), samples)
+            )
+
+        except (KeyError, ValueError, TypeError, OverflowError):
+            by_flow.setdefault(flow, []).append(None)
+
+    result = []
+
+    for flow, values in sorted(by_flow.items()):
+        record = {
+            'flow_id': flow,
+            'coveredPackets': None,
+            'highestBoundMs': None,
+            'p50': None,
+            'p95': None,
+            'p99': None,
+            'status': 'unavailable'
+        }
+
+        if any(v is None for v in values):
+            result.append(record)
+            continue
+
+        ordered = sorted(values)
+
+        bounds = [v[0] for v in ordered]
+        counts = [v[1] for v in ordered]
+        sample_counts = {v[2] for v in ordered}
+
+        # Reject visibly inconsistent bucket sets or cumulative counts.
+        # Equal sample counts alone cannot prove timestamp completeness.
+        if (
+            len(set(bounds)) != len(bounds)
+            or len(sample_counts) != 1
+            or any(a > b for a, b in zip(counts, counts[1:]))
+        ):
+            result.append(record)
+            continue
+
+        total = counts[-1]
+        record['coveredPackets'] = total
+        record['highestBoundMs'] = bounds[-1]
+
+        if total:
+            for name, pct in [('p50', 50), ('p95', 95), ('p99', 99)]:
+                rank = (total * pct + 99) // 100
+                record[name] = next(
+                    bound
+                    for bound, count, _ in ordered
+                    if count >= rank
+                )
+
+            record['status'] = 'covered-population-upper-bound'
+        else:
+            record['status'] = 'no-covered-packets'
+
+        result.append(record)
+
+    return result
+
+
 @router.get('/clients/{mac}/history/charts')
 async def client_history_charts(
     mac: str,
@@ -1287,81 +1697,11 @@ async def client_history_charts(
                 if set(config['columns']) <= columns
             }
 
-            expressions = []
+            condition = identity_filter(dataset, mac, flow_ids)
 
-            for name, config in available_metrics.items():
-
-                expressions.append(
-                    f"{config['sql']} AS \"{name}\""
-                )
-
-            selections = ','.join(
-                groups
-                + ['count(*) AS samples']
-                + expressions
-            )
-
-            group_sql = ','.join(groups)
-
-            condition = identity_filter(
-                dataset,
-                mac,
-                flow_ids
-            )
-
-            where = predicate(
-                site,
-                start,
-                end
-            )
-
-            chart_sql = f'''
-                SELECT
-
-                    date_bin(
-                        INTERVAL '{step} seconds',
-                        time
-                    ) AS bucket,
-
-                    {selections}
-
-                FROM {table}
-
-                WHERE {where}
-                    AND {condition}
-
-                GROUP BY bucket,{group_sql}
-
-                ORDER BY bucket,{group_sql}
-            '''
-
-            summary_sql = f'''
-                SELECT
-                    {selections},
-
-                    min(time) AS first_seen,
-
-                    max(time) AS last_seen
-
-                FROM {table}
-
-                WHERE {where}
-                    AND {condition}
-
-                GROUP BY {group_sql}
-
-                ORDER BY {group_sql}
-            '''
-
-            rows, summaries = await asyncio.gather(
-
-                query_influx(
-                    influx, chart_sql
-                ),
-
-                query_influx(
-                    influx, summary_sql
-                )
+            rows, summaries = await history_charts(
+                influx, site, table, condition, groups,
+                available_metrics, step, start, end
             )
 
         # Retrieve actual configured flow directions.
@@ -1501,6 +1841,17 @@ async def client_history_charts(
             'Mean reported percentiles are not '
             'percentiles of the combined packet population.'
         )
+        warnings.append(
+            'Throughput is the mean of observed samples, not a '
+            'complete wall-clock interval rate. Missing telemetry '
+            'is not zero traffic.'
+        )
+        warnings.append(
+            'Reported jitter is generator p95 minus p50 '
+            '(latency spread), not inter-packet delay variation. '
+            'Deadline misses include lost packets and late departures; '
+            'late departures can originate in earlier intervals.'
+        )
 
     if dataset == 'association':
 
@@ -1514,7 +1865,25 @@ async def client_history_charts(
 
         warnings.append(
             'Byte totals assume the schema v3 '
-            'interval-byte convention.'
+            'interval-byte convention. Retry percentage is an '
+            'observation-weighted mean, not a packet-weighted retry ratio.'
+        )
+
+    histogram_extra = {}
+
+    if dataset == 'flow_lat_hist':
+
+        # Existing engineering-only dataset permission is preserved.
+        # The estimates describe only the covered histogram population.
+        histogram_extra['histogramPercentiles'] = histogram_percentiles(
+            summaries
+        ) if 'packets' in available_metrics else []
+
+        warnings.append(
+            'Histogram estimates are flow-level bucket upper bounds '
+            'for observations covered by the highest reported threshold. '
+            'Packets beyond that threshold and missing histogram samples '
+            'cannot be reconstructed. No BSSID attribution is available.'
         )
 
     return envelope(meta, {
@@ -1548,7 +1917,8 @@ async def client_history_charts(
 
         'summary': summary,
 
-        'warnings': warnings
+        'warnings': warnings,
+        **histogram_extra
     })
 
 

@@ -1,18 +1,22 @@
 # ADWISER Backend
 
-FastAPI backend for monitoring Wi-Fi networks, clients, flows,
-scheduling, alerts and historical telemetry.
+FastAPI backend for Wi-Fi network monitoring, scheduling visibility, SLA monitoring, alerts and historical telemetry.
+
+## Architecture
+
+- **FastAPI:** REST APIs and WebSocket communication.
+- **PostgreSQL:** Configuration, inventory, authentication, alerts and client lifecycle.
+- **InfluxDB 3 Core:** Network telemetry and schedule snapshots.
 
 ## Installation
 
-Install ingestion before installing the backend.
+Install ADWISER Ingestion before installing the backend.
 
 ```bash
 bash install.sh
 ```
 
-The installer handles system prerequisites, Python dependencies,
-PostgreSQL provisioning, SQL migrations and administrator setup.
+The installer manages system prerequisites, Python dependencies, PostgreSQL provisioning, database initialization and administrator setup.
 
 ## Service Management
 
@@ -21,16 +25,9 @@ bash start.sh
 bash stop.sh
 ```
 
-Manual execution:
-
-```bash
-source .venv/bin/activate
-python -m uvicorn app.main:app --host 127.0.0.1 --port 3001
-```
-
 ## Configuration
 
-Configure environment variables using `.env.example`.
+Environment variables are configured through `.env`.
 
 | Component | Default |
 |---|---|
@@ -39,8 +36,10 @@ Configure environment variables using `.env.example`.
 | PostgreSQL database | adwiser_config_v3 |
 | InfluxDB port | 8182 |
 | InfluxDB database | adwiser_raw_v3 |
-| Initial site | site-01 |
-| Initial floor | floor-01 |
+| Concurrent InfluxDB queries | 4 |
+| Historical access | 7 days |
+
+For the tested deployment, set `INFLUX_MAX_CONCURRENT_QUERIES=2`.
 
 ## Project Structure
 
@@ -57,9 +56,12 @@ adwiser-backend/
 │   ├── workers.py
 │   └── live.py
 ├── database/
+│   ├── schema.sql
+│   └── seed.sql
 ├── tests/
-├── requirements.txt
 ├── .env.example
+├── .gitignore
+├── requirements.txt
 ├── install.sh
 ├── start.sh
 ├── stop.sh
@@ -72,19 +74,19 @@ adwiser-backend/
 |---|---|
 | main.py | Application lifecycle |
 | config.py | Environment configuration |
-| db.py | Database connections and inventory |
+| db.py | Database connectivity and inventory synchronization |
 | auth.py | Authentication and administration |
-| api.py | Monitoring APIs |
-| history.py | Historical queries, charts and CSV |
-| workers.py | Inventory, schedule and alert workers |
-| live.py | WebSocket communication |
+| api.py | Network monitoring APIs |
+| history.py | Historical queries, aggregation and CSV export |
+| workers.py | Inventory, association lifecycle and alert evaluation |
+| live.py | WebSocket communication and live updates |
 
-## Database Migrations
+## Database Initialization
 
-Apply migrations 001 through 009 in numeric order.
+- `schema.sql`: Final PostgreSQL tables, indexes, constraints and triggers.
+- `seed.sql`: Initial permissions, alert rules, site and floor configuration.
 
-Migration 008 initialises the pilot site and floor.
-AP locations are managed separately by administrators.
+The installer initializes fresh databases and verifies existing database migration history. Existing configuration and records are preserved during baseline adoption.
 
 ## API Documentation
 
@@ -92,3 +94,9 @@ AP locations are managed separately by administrators.
 - OpenAPI: http://127.0.0.1:3001/openapi.json
 - Health: http://127.0.0.1:3001/health
 - Readiness: http://127.0.0.1:3001/ready
+
+## Data Persistence
+
+PostgreSQL and InfluxDB use persistent storage. Stopping the backend does not delete database records.
+
+The seven-day historical API access limit does not automatically delete older InfluxDB telemetry.
